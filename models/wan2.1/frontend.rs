@@ -202,8 +202,17 @@ fn html_unescape(text: &str) -> String {
 /// scripts) is refused rather than approximated.
 pub fn clean_prompt(text: &str) -> Result<String> {
     // ftfy.fix_text with unescape_html="auto": text with '<' may be HTML and is refused below;
-    // otherwise its entities are decoded first.
-    let unescaped = if text.contains('<') { text.to_string() } else { ftfy_unescape_html(text) };
+    // otherwise its entities are decoded first. fix_text repeats its fixes until the text stops
+    // changing, so an entity escaped twice ("&amp;rsquo;") is decoded all the way here and the
+    // quote, width and ligature fixes and the refusals below see the decoded character.
+    let unescaped = if text.contains('<') { text.to_string() } else {
+        let mut decoded = ftfy_unescape_html(text);
+        loop {
+            let next = ftfy_unescape_html(&decoded);
+            if next == decoded { break decoded; }
+            decoded = next;
+        }
+    };
     let text = unescaped.as_str();
     let mut fixed = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
@@ -256,6 +265,19 @@ pub fn clean_prompt(text: &str) -> Result<String> {
     // html.unescape twice and strip, then re.sub(r'\s+', ' ') and strip.
     let fixed = html_unescape(&html_unescape(&fixed));
     Ok(fixed.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(test)]
+mod clean_prompt_tests {
+    use super::clean_prompt;
+    #[test]
+    fn twice_escaped_entities_decode_like_ftfy() {
+        // ftfy.fix_text("&amp;rsquo;") is "'" (it repeats until nothing changes), as is "&rsquo;".
+        assert_eq!(clean_prompt("Levi&amp;rsquo;s jeans").unwrap(), "Levi's jeans");
+        assert_eq!(clean_prompt("&amp;ldquo;Hi&amp;rdquo;").unwrap(), "\"Hi\"");
+        assert_eq!(clean_prompt("Levi&rsquo;s").unwrap(), "Levi's");
+        assert_eq!(clean_prompt("AT&amp;amp;T").unwrap(), "AT&T");
+    }
 }
 
 /// HuggingfaceTokenizer(umt5-xxl, seq_len 512, clean='whitespace')([text]) after `clean_prompt`:
