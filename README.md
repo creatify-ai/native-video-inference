@@ -16,6 +16,16 @@ pinned commit. It is built for cold start: a fresh container reaches its first D
 6–9 s at P50 while reading 47–96 GB of weights, and warm requests run on the same level as SGLang
 and vLLM-Omni.
 
+- **[2026/12] A different model on every request.** One container serves MiniMax H3, Wan 2.1 and
+  LTX 2.5 and picks the model per request. While a request decodes, the next request's model
+  (43–108 GB) is copied to the GPU, so a switch adds at most about 0.2 s to the first DiT step.
+  [Real-time model switching](#real-time-model-switching)
+- **[2026/11] About 10× faster cold start.** A fresh B200 container reaches its first DiT step in
+  about 7 s, against 65–75 s for SGLang Diffusion and vLLM-Omni. On our production traffic, that
+  cuts idle GPU time by 84%.
+  [Blog post](https://creatify-ai.github.io/native-video-inference/blog-cold-start.html) ·
+  [Cold start](#cold-start)
+
 | Model | Task | Directory | Modal example |
 | --- | --- | --- | --- |
 | [MiniMax H3](models/minimax_h3_official/README.md) | First/last frame to video+audio (FL2VA), reference to video+audio (Ref2VA) | `models/minimax_h3_official` | [`examples/modal/h3.py`](examples/modal/h3.py) |
