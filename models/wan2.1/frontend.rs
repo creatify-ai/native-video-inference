@@ -201,9 +201,30 @@ fn html_unescape(text: &str) -> String {
 /// fullwidth ASCII forms and curly quotes. Other text (possible mojibake, HTML entities, other
 /// scripts) is refused rather than approximated.
 pub fn clean_prompt(text: &str) -> Result<String> {
-    // ftfy.fix_text with unescape_html="auto": text with '<' may be HTML and is refused below;
-    // otherwise its entities are decoded first.
-    let unescaped = if text.contains('<') { text.to_string() } else { ftfy_unescape_html(text) };
+    // ftfy.fix_text with unescape_html="auto" decides once, on the text it is given: with a '<' it
+    // may be HTML and its entities stay (not ported, refused); without one they are decoded, and
+    // a '<' that decoding produces ("&lt;") is ordinary text from then on.
+    if text.contains('<') { return Err("prompt has '<' (ftfy html policy not ported)".into()); }
+    // fix_text repeats all of its fixes until the text stops changing, so an entity escaped twice
+    // ("&amp;rsquo;") or spelled in fullwidth forms (U+FF06 "rsquo;") still ends as the character
+    // the fixes after it normalize. Every pass removes entities, ligatures, fullwidth forms or
+    // curly quotes and adds none, so the loop ends.
+    let mut fixed = ftfy_fix_pass(text)?;
+    loop {
+        let next = ftfy_fix_pass(&fixed)?;
+        if next == fixed { break; }
+        fixed = next;
+    }
+    // html.unescape twice and strip, then re.sub(r'\s+', ' ') and strip.
+    let fixed = html_unescape(&html_unescape(&fixed));
+    Ok(fixed.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// One pass of ftfy's fix loop: unescape_html, then (per character) fix_latin_ligatures,
+/// fix_character_width, uncurl_quotes, fix_line_breaks and remove_control_chars. Text the
+/// unported fixes would change is refused.
+fn ftfy_fix_pass(text: &str) -> Result<String> {
+    let unescaped = ftfy_unescape_html(text);
     let text = unescaped.as_str();
     let mut fixed = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
@@ -232,7 +253,6 @@ pub fn clean_prompt(text: &str) -> Result<String> {
             // remove_terminal_escapes (ESC [ ... letter) is not ported; replace_lossy_sequences works on U+FFFD.
             0x1B => return Err("prompt has a terminal escape (ftfy remove_terminal_escapes not ported)".into()),
             0xFFFD => return Err("prompt has U+FFFD (ftfy replace_lossy_sequences not ported)".into()),
-            0x3C => return Err("prompt has '<' (ftfy html policy not ported)".into()),
             // fix_line_breaks
             0x0D => { fixed.push('\n'); if chars.get(i + 1) == Some(&'\n') { i += 1; } }
             0x2028 | 0x2029 => fixed.push('\n'),
@@ -253,9 +273,43 @@ pub fn clean_prompt(text: &str) -> Result<String> {
         }
         i += 1;
     }
-    // html.unescape twice and strip, then re.sub(r'\s+', ' ') and strip.
-    let fixed = html_unescape(&html_unescape(&fixed));
-    Ok(fixed.split_whitespace().collect::<Vec<_>>().join(" "))
+    Ok(fixed)
+}
+
+#[cfg(test)]
+mod clean_prompt_tests {
+    use super::clean_prompt;
+    #[test]
+    fn twice_escaped_entities_decode_like_ftfy() {
+        // ftfy.fix_text("&amp;rsquo;") is "'" (it repeats until nothing changes), as is "&rsquo;".
+        assert_eq!(clean_prompt("Levi&amp;rsquo;s jeans").unwrap(), "Levi's jeans");
+        assert_eq!(clean_prompt("&amp;ldquo;Hi&amp;rdquo;").unwrap(), "\"Hi\"");
+        assert_eq!(clean_prompt("Levi&rsquo;s").unwrap(), "Levi's");
+        assert_eq!(clean_prompt("AT&amp;amp;T").unwrap(), "AT&T");
+    }
+    #[test]
+    fn decoded_less_than_is_text() {
+        // Only a '<' in the prompt itself turns ftfy's entity decoding off (refused here).
+        assert_eq!(clean_prompt("5 &lt; 6").unwrap(), "5 < 6");
+        assert_eq!(clean_prompt("5 &amp;lt; 6").unwrap(), "5 < 6");
+        assert_eq!(clean_prompt("&amp;lt;b&amp;gt; bold").unwrap(), "<b> bold");
+        assert!(clean_prompt("5 < 6").is_err());
+        assert!(clean_prompt("<b>Levi&rsquo;s</b>").is_err());
+    }
+    #[test]
+    fn entities_revealed_by_a_later_fix_decode_like_ftfy() {
+        // fix_character_width turns the fullwidth forms into an entity, which the next pass decodes.
+        assert_eq!(clean_prompt("Levi\u{FF06}rsquo;s").unwrap(), "Levi's");
+        assert_eq!(clean_prompt("Levi\u{FF06}amp;rsquo;s").unwrap(), "Levi's");
+        assert_eq!(clean_prompt("Levi&rsquo\u{FF1B}s").unwrap(), "Levi's");
+        assert_eq!(clean_prompt("Levi\u{FF06}\u{FF52}\u{FF53}\u{FF51}\u{FF55}\u{FF4F}\u{FF1B}s").unwrap(), "Levi's");
+    }
+    #[test]
+    fn twice_escaped_text_the_port_refuses_is_still_refused() {
+        // ftfy would repair this mojibake ("\u{c3}\u{a9}" to "\u{e9}"); the port refuses it once decoded.
+        assert!(clean_prompt("&amp;Atilde;&amp;copy;").is_err());
+        assert!(clean_prompt("&Atilde;&copy;").is_err());
+    }
 }
 
 /// HuggingfaceTokenizer(umt5-xxl, seq_len 512, clean='whitespace')([text]) after `clean_prompt`:
