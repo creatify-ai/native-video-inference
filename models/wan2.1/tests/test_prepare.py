@@ -109,3 +109,32 @@ def test_rope_table_has_wan_layout():
     assert shape == [1024, 64, 2] and dtype == 'torch.float64'
     assert row0 == 64.0  # position 0: cos 0 = 1, sin 0 = 0 for each of the 64 frequencies
     assert first == pytest.approx([0.5403023058681398, 0.8414709848078965])  # position 1, theta^0
+
+
+@needs_numpy
+def test_resident_export_keeps_clip_visual_in_its_runtime_fp16(tmp_path):
+    """Resident switching keeps runtime dtypes in host memory: CLIP's visual tower becomes FP16,
+    as the convert kernel would make it at load (round to nearest even); nothing else changes."""
+    import numpy as np
+    prepare = load()
+    prepared = tmp_path / 'prepared'
+    (prepared / 'clip').mkdir(parents=True)
+    values = [1.0, 1.0 + 2 ** -11, 1.0 + 3 * 2 ** -11, 70000.0, -0.0, 2 ** -24 * 0.75]
+    write_safetensors(prepared / 'clip' / 'clip.safetensors', {
+        'visual.proj': ('F32', f32(*values), [6]), 'textual.proj': ('F32', f32(2.0), [1])})
+    write_safetensors(prepared / 'dit.safetensors', {'w': ('BF16', b'\x80\x3f', [1])})
+    manifest = prepare.build({'prepared': str(prepared)}, [('prepared', 'clip/clip.safetensors', 'clip.'),
+                                                           ('prepared', 'dit.safetensors', 'dit.')])
+    prepare.write(manifest, prepared / 'manifest.json')
+    out = tmp_path / 'resident'
+    digest = prepare.resident_export(prepared, out)
+    exported = json.loads((out / 'manifest.json').read_bytes())
+    assert hashlib.sha256((out / 'manifest.json').read_bytes()).hexdigest() == digest
+    visual = exported['tensors']['clip.visual.proj']
+    assert visual['dtype'] == 'F16' and visual['bytes'] == 12 and exported['files'][visual['file']]['root'] == 'resident'
+    with np.errstate(over='ignore'):
+        expected = np.array(values, dtype='<f4').astype('<f2').tobytes()
+    assert hashlib.sha256(expected).hexdigest() == visual['sha256']
+    assert np.frombuffer(expected, '<f2')[3] == np.inf, 'out-of-range values overflow as __float2half_rn does'
+    for name in ('clip.textual.proj', 'dit.w'):
+        assert exported['tensors'][name] == manifest['tensors'][name]

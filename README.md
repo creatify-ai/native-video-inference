@@ -184,6 +184,39 @@ Pass your own input with `--prompt` (and `--image` for Wan, `--first-frame` for 
 LTX), and `--gpus 2` to run any of them on two B200s; each model README lists its options, pinned
 versions, supported geometry and GPU requirements.
 
+## Real-time model switching
+
+One container can serve MiniMax H3 (FL2VA and Ref2VA), Wan 2.1 and LTX 2.5 and switch models
+from one request to the next. Run each model's example once first, with the same Volume settings
+and `--gpus`; this example reads the weights they prepare:
+
+```sh
+modal run examples/modal/switch.py --quick
+```
+
+One native process per GPU set computes every request: H3's DiT server, which also hosts Wan's and
+LTX's native backends. It keeps every model's weights in pinned host memory. While a request
+decodes its video, the scheduler ([`core_infra/runtime/resident_service.py`](core_infra/runtime/resident_service.py))
+frees what that model will not use again and copies the next request's model (43–108 GB) into that
+memory, so the next request starts about as fast as a request to the model already on the GPU.
+Extra time to the first DiT step of a switch over such a request, median of two rounds with
+`--quick` (2 sampling steps), on 2026-12-10:
+
+| Switch | One B200 | Two B200s |
+| --- | ---: | ---: |
+| Ref2VA → LTX 2.5 | +96 ms | +72 ms |
+| LTX 2.5 → Wan 2.1 | +162 ms | +189 ms |
+| Wan 2.1 → FL2VA | +2 ms | +12 ms |
+| FL2VA → Ref2VA | +185 ms | −18 ms |
+
+On one B200 we ran all twelve directions between the four (four orders); their medians range from
+−59 to +186 ms. Raw outputs repeat bit for bit. LTX's and FL2VA's videos equal those of their own
+examples byte for byte. Wan's do not: in one container every model uses LTX's CUDA libraries (CUDA
+13.2, cuBLAS 13.4, cuDNN 9.24), and Wan's parity with its reference holds for its own pins. A
+model's first request in a container takes 2–25 s to its first DiT step, as it first uses its
+kernels. [`switching/`](switching/__init__.py) describes the design and
+[`examples/modal/switch.py`](examples/modal/switch.py) its options.
+
 ## Compared with SGLang and vLLM-Omni
 
 <picture>

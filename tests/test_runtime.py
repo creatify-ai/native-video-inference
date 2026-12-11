@@ -117,7 +117,7 @@ def test_pipeline_session_serializes_requests_and_closes_after_its_context(tmp_p
     pipeline = object.__new__(MiniMaxH3Pipeline)
     pipeline.config = {'workflow': 'fl2va'}
     active, maximum, identities = 0, 0, []
-    def request(value, output, runtime):
+    def request(value, output, runtime, after_transformer=None):
         nonlocal active, maximum
         active += 1
         maximum = max(maximum, active)

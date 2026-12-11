@@ -95,6 +95,10 @@ impl<'d> Vae<'d> {
                   inv_std: Buffer::upload(&inv, device)? })
     }
     fn st(&self) -> Stream { self.device.stream }
+    /// Bytes of this decoder's cuDNN workspace.
+    pub fn workspace_bytes(&self) -> usize { self.conv.workspace_bytes() }
+    /// Frees this decoder's cuDNN workspace (allocated again by its next convolution).
+    pub fn release_workspace(&self) -> Result<()> { self.conv.release_workspace(self.st()) }
     fn w(&self, name: &str) -> Result<u64> {
         self.weights.get(name).map(|b| b.dev()).ok_or_else(|| format!("VAE weight {name} missing").into())
     }

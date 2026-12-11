@@ -26,7 +26,9 @@ fn cuda(code:c_int)->Result<()> {
 pub fn enabled()->Result<bool> {
     match std::env::var("H3_DIT_HOST_CACHE").as_deref() {
         Err(_)|Ok("0")=>Ok(false), Ok("1")=>{
-            if std::env::var("H3_CP_WORLD").is_ok_and(|v|v!="1")
+            // A real-time switching owner's CP rank keeps its own shards in its own process-owned
+            // cache; any other CP rank reads its fixed package.
+            if (std::env::var("H3_CP_WORLD").is_ok_and(|v|v!="1") && std::env::var_os("H3_SWITCH_SELECTIONS").is_none())
                 || std::env::var_os("H3_DIT_MODEL_CATALOG").is_some()
                 || (std::env::var("H3_MODEL_LOAD_ASYNC_SHA").is_ok_and(|v|v!="0")
                     && std::env::var("H3_DIT_CACHE_ASYNC_SHA").as_deref()!=Ok("1")) {
@@ -122,7 +124,9 @@ pub struct Cache {
 impl Cache {
     fn from_env()->Result<Self> {
         let gib:usize=std::env::var("H3_DIT_HOST_CACHE_GIB").unwrap_or_else(|_|"43".into()).parse()?;
-        let maximum=if std::env::var_os("H3_DIT_ON_DEMAND_CATALOG").is_some() {96}else{64};
+        // Real-time switching retains every admitted selection (FL2VA and Ref2VA) in RAM.
+        let maximum=if std::env::var_os("H3_DIT_ON_DEMAND_CATALOG").is_some()
+            || std::env::var_os("H3_SWITCH_SELECTIONS").is_some() {96}else{64};
         if !(1..=maximum).contains(&gib) {return Err(format!("H3_DIT_HOST_CACHE_GIB must be 1..={maximum}").into());}
         Ok(Self {entries:HashMap::new(),budget:gib.checked_mul(1<<30).ok_or("pinned budget overflow")?,
                  allocated:0,counters:Counters::default(),background:if async_sha()? {Some(background::Background::new()?)}else{None}})
@@ -230,6 +234,53 @@ impl Cache {
             "upload_bytes":bytes,"pin_alloc_seconds":pin_alloc_seconds,"h2d_api_seconds":h2d_api_seconds,
             "upload_and_wait_seconds":elapsed,"cache":self.report()}))
     }
+    /// The fill half of `upload`: read, verify and retain `jobs` without any device copy.
+    fn fill(&mut self,jobs:&[Job],config:Config)->Result<Value> {
+        config.validate()?;
+        if deferred()? {self.harvest();}
+        else if let Some(background)=&mut self.background {let ready=background.pause_prefill();background.foreground();self.publish_background(ready);}
+        let keys=jobs.iter().map(Key::new).collect::<Result<Vec<_>>>()?;
+        let mut missing=Vec::new();
+        let mut positions=HashMap::new();
+        let mut needed=0usize;
+        for (index,key) in keys.iter().enumerate() {
+            if self.entries.contains_key(key) || positions.contains_key(key) {continue;}
+            let extent=key.bytes.checked_add(255).ok_or("pinned extent overflow")? & !255;
+            positions.insert(key.clone(),needed);
+            needed=needed.checked_add(extent).ok_or("pinned allocation overflow")?;
+            missing.push(index);
+        }
+        if self.allocated.checked_add(needed).is_none_or(|n|n>self.budget) {
+            return Err(format!("pinned DiT cache budget exceeded: retained={} additional={} budget={}",
+                               self.allocated,needed,self.budget).into());
+        }
+        let allocated_at=Instant::now();
+        let allocation=if needed>0 {Some(Arc::new(Allocation::new(needed)?))} else {None};
+        let pin_alloc_seconds=if needed>0 {allocated_at.elapsed().as_secs_f64()} else {0.0};
+        let views=keys.iter().map(|key|self.entries.get(key).cloned().unwrap_or_else(||Entry {
+            allocation:allocation.as_ref().unwrap().clone(),offset:positions[key],bytes:key.bytes,
+            finite_bf16_verified:false})).collect::<Vec<_>>();
+        let read_bytes=missing.iter().try_fold(0usize,|n,&i|n.checked_add(jobs[i].bytes).ok_or("pinned read count overflow"))?;
+        let began=Instant::now();
+        if !missing.is_empty() {
+            // As in `upload`: no entry is published until every payload's SHA-256 has passed.
+            let source=missing.iter().map(|&i|jobs[i].clone()).collect();
+            let mut readers=if self.background.is_some(){ReaderPool::start_guarded(source,config)?}else{ReaderPool::start(source,config)?};
+            readers.consume_all(|i,offset,data| {
+                let host=views[missing[i]].pointer(offset,data.len()).map_err(|e|e.to_string())?;
+                unsafe {ptr::copy_nonoverlapping(data.as_ptr(),host,data.len());}
+                Ok(())
+            })?;
+        }
+        let hit_files=keys.iter().filter(|k|self.entries.contains_key(*k)).count();
+        for (key,view) in keys.into_iter().zip(views) {self.entries.entry(key).or_insert(view);}
+        self.allocated+=needed;
+        self.counters.payload_read_bytes+=read_bytes;
+        self.counters.payload_sha_bytes+=if self.background.is_some(){0}else{read_bytes};self.counters.fill_copy_bytes+=read_bytes;
+        self.counters.pin_alloc_seconds+=pin_alloc_seconds;
+        Ok(json!({"files":jobs.len(),"cache_hit_files":hit_files,"payload_read_bytes":read_bytes,
+            "pin_alloc_seconds":pin_alloc_seconds,"fill_seconds":began.elapsed().as_secs_f64(),"cache":self.report()}))
+    }
     fn contains(&mut self,jobs:&[Job])->Result<bool> {
         self.harvest();
         if self.background.as_ref().is_some_and(|b|!b.healthy()){return Ok(false);}
@@ -278,6 +329,16 @@ pub unsafe fn upload(jobs:&[Job],destinations:&[*mut c_void],stream:*mut c_void,
         let mut cache=cell.borrow_mut();
         if cache.is_none() {*cache=Some(Cache::from_env()?);}
         unsafe {cache.as_mut().unwrap().upload(jobs,destinations,stream,config,finite_bf16)}
+    })
+}
+/// Real-time switching's host warm: every job's verified bytes pinned in RAM, no GPU work.
+pub fn warm_host(jobs:&[Job])->Result<Value> {
+    if !enabled()? {return Err("pinned DiT cache is not enabled".into());}
+    let config=Config::from_env()?.ok_or("pinned DiT cache requires the bounded model pipeline")?;
+    CACHE.with(|cell| {
+        let mut cache=cell.borrow_mut();
+        if cache.is_none() {*cache=Some(Cache::from_env()?);}
+        cache.as_mut().unwrap().fill(jobs,config)
     })
 }
 pub fn report()->Value {

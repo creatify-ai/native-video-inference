@@ -238,3 +238,5 @@ pub mod numerics;
 
 #[cfg(feature="cuda")]
 pub mod server;
+#[cfg(feature="external-backends")]
+pub mod weight_residency;

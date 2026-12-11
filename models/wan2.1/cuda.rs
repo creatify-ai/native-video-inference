@@ -120,6 +120,11 @@ impl Device {
     }
     pub fn free_bytes(&self)->Result<usize>{let(mut free,mut total)=(0,0);check(unsafe{cudaMemGetInfo(&mut free,&mut total)},"cudaMemGetInfo")?;Ok(free)}
     pub fn release_idle(&self){release_cached(self.index);}
+    /// Frees the cached blocks of this device that the video decoder did not allocate, except at
+    /// least `keep` bytes of them; returns the bytes freed and kept.
+    pub fn release_idle_except_decoder(&self,keep:usize)->(usize,usize){release_cached_except(self.index,Some(DECODER),keep)}
+    /// Bytes of this device's cached blocks that the video decoder allocated.
+    pub fn decoder_cached_bytes(&self)->usize{cached_bytes(self.index,DECODER)}
 }
 impl Drop for Device {
     fn drop(&mut self) { unsafe { cudaStreamSynchronize(self.stream); cudaStreamDestroy(self.stream); } }
@@ -132,11 +137,20 @@ impl Drop for Device {
 /// calls (cudaFree blocks the host until the device is idle). Reuse is stream ordered: each device
 /// has one stream, and cross-device readers finish before the owning stream drops their buffers.
 /// `WAN_NO_POOL=1` restores plain cudaMalloc/cudaFree.
-pub struct Buffer { ptr: *mut c_void, bytes: usize, device: c_int, class: usize }
+pub struct Buffer { ptr: *mut c_void, bytes: usize, device: c_int, class: usize, tag: u8 }
 
-type Pool = std::collections::HashMap<(c_int, usize), Vec<usize>>;
+/// Cached blocks carry the tag of the phase that allocated them, so a retirement can free what the
+/// remaining phase never reuses and keep what it does.
+type Pool = std::collections::HashMap<(c_int, usize), Vec<(usize, u8)>>;
 static POOL: std::sync::Mutex<Option<Pool>> = std::sync::Mutex::new(None);
 thread_local! {static RETIRING:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+thread_local! {static TAG:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};}
+/// Blocks allocated by the video decoder.
+pub const DECODER: u8 = 1;
+/// Allocations of the calling thread carry `tag` until the scope ends.
+pub struct PoolTag(u8);
+impl PoolTag{pub fn enter(tag:u8)->Self{Self(TAG.with(|v|v.replace(tag)))}}
+impl Drop for PoolTag{fn drop(&mut self){TAG.with(|v|v.set(self.0));}}
 /// Last-use object destruction releases its private scratch as well as weights.
 /// Existing cached blocks (which the decoder may reuse) remain untouched.
 pub struct RetirementScope;
@@ -170,12 +184,12 @@ impl Buffer {
         let class = size_class(bytes);
         if pool_enabled() {
             let cached = POOL.lock().unwrap().get_or_insert_with(Pool::new).get_mut(&(device, class)).and_then(Vec::pop);
-            if let Some(ptr) = cached {
+            if let Some((ptr, _)) = cached {
                 if pool_flag("WAN_POOL_ZERO") {
                     let stream = device_stream(device).unwrap_or(std::ptr::null_mut());
                     check(unsafe { cudaMemsetAsync(ptr as *mut c_void, 0, class, stream) }, "pool zero")?;
                 }
-                return Ok(Self { ptr: ptr as *mut c_void, bytes, device, class });
+                return Ok(Self { ptr: ptr as *mut c_void, bytes, device, class, tag: TAG.with(|v| v.get()) });
             }
         }
         let mut ptr = std::ptr::null_mut();
@@ -184,7 +198,7 @@ impl Buffer {
             release_cached(device);  // out of memory with blocks cached: free them and retry once
             check(unsafe { cudaMalloc(&mut ptr, class) }, "cudaMalloc")?;
         }
-        Ok(Self { ptr, bytes, device, class })
+        Ok(Self { ptr, bytes, device, class, tag: TAG.with(|v| v.get()) })
     }
     /// Filled with 0xFF so an unwritten output can never match a reference.
     pub fn poisoned(bytes: usize, device: &Device) -> Result<Self> {
@@ -196,7 +210,7 @@ impl Buffer {
     pub fn view(ptr: u64, bytes: usize) -> Result<Self> {
         let mut device: c_int = 0;
         check(unsafe { cudaGetDevice(&mut device) }, "cudaGetDevice")?;
-        Ok(Self { ptr: ptr as *mut c_void, bytes, device, class: 0 })
+        Ok(Self { ptr: ptr as *mut c_void, bytes, device, class: 0, tag: 0 })
     }
     pub fn upload(data: &[u8], device: &Device) -> Result<Self> {
         let buffer = Self::new(data.len())?;
@@ -253,7 +267,7 @@ impl Drop for Buffer {
                 let mut current: c_int = 0;
                 unsafe { cudaGetDevice(&mut current); cudaSetDevice(self.device); cudaDeviceSynchronize(); cudaSetDevice(current); }
             }
-            POOL.lock().unwrap().get_or_insert_with(Pool::new).entry((self.device, self.class)).or_default().push(self.ptr as usize);
+            POOL.lock().unwrap().get_or_insert_with(Pool::new).entry((self.device, self.class)).or_default().push((self.ptr as usize, self.tag));
         } else {
             unsafe { cudaFree(self.ptr); }
         }
@@ -269,16 +283,39 @@ pub extern "C" fn release_cached_current_device() -> c_int {
 }
 
 /// Frees the cached (unused) blocks of `device`.
-fn release_cached(device: c_int) {
-    let blocks: Vec<usize> = match POOL.lock().unwrap().as_mut() {
-        Some(pool) => pool.iter_mut().filter(|((d, _), _)| *d == device).flat_map(|(_, v)| v.drain(..)).collect(),
+fn release_cached(device: c_int) { release_cached_except(device, None, 0); }
+
+/// Bytes of the cached blocks of `device` allocated under `tag`.
+fn cached_bytes(device: c_int, tag: u8) -> usize {
+    POOL.lock().unwrap().as_ref().map_or(0, |pool| pool.iter().filter(|((d, _), _)| *d == device)
+        .map(|((_, class), cached)| class * cached.iter().filter(|(_, t)| *t == tag).count()).sum())
+}
+
+/// Frees the cached blocks of `device`, except those allocated under `keep_tag` and at least
+/// `keep_bytes` of the others; returns the bytes freed and the bytes of others kept.
+fn release_cached_except(device: c_int, keep_tag: Option<u8>, keep_bytes: usize) -> (usize, usize) {
+    let mut kept = 0;
+    let blocks: Vec<(usize, usize)> = match POOL.lock().unwrap().as_mut() {
+        Some(pool) => {
+            let mut freed = Vec::new();
+            for ((_, class), cached) in pool.iter_mut().filter(|((d, _), _)| *d == device) {
+                cached.retain(|(ptr, tag)| {
+                    if Some(*tag) == keep_tag { return true; }
+                    if kept < keep_bytes { kept += *class; return true; }
+                    freed.push((*ptr, *class));
+                    false
+                });
+            }
+            freed
+        }
         None => Vec::new(),
     };
     let mut current: c_int = 0;
     unsafe {
         cudaGetDevice(&mut current);
         cudaSetDevice(device);
-        for ptr in blocks { cudaFree(ptr as *mut c_void); }
+        for (ptr, _) in &blocks { cudaFree(*ptr as *mut c_void); }
         cudaSetDevice(current);
     }
+    (blocks.iter().map(|(_, class)| class).sum(), kept)
 }

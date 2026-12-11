@@ -76,33 +76,51 @@ fn shard_manifest(settings:&Value)->Result<(PathBuf,crate::weight_shards::Manife
 /// This rank's shard bytes on bounded parallel readers, started before CUDA and the communicator.
 /// With slices, job i fills `pieces[i]` = (group, offset in this rank's shard); without, job i is
 /// group i's shard file. `ShardedWeights::load` admits the manifest again before any upload.
-pub(crate) struct ShardReaders {pool:crate::weight_loader::ReaderPool,config:crate::weight_loader::Config,
-    manifest_sha256:String,pieces:Option<Vec<(usize,usize)>>}
+pub(crate) struct ShardReaders {pool:Option<crate::weight_loader::ReaderPool>,jobs:Vec<crate::weight_loader::Job>,
+    config:crate::weight_loader::Config,manifest_sha256:String,pieces:Option<Vec<(usize,usize)>>}
+/// This rank's shard payload as reader jobs: with slices, job i fills `pieces[i]` = (group, offset in
+/// this rank's shard); without, job i is group i's shard file. Also the manifest's SHA-256.
+pub(crate) fn rank_shard_jobs(model:&Value,weights_root:&Path)
+    ->Result<(Vec<crate::weight_loader::Job>,Option<Vec<(usize,usize)>>,String)> {
+    let settings=&model["weight_sharding"];
+    let (root,manifest,digest)=shard_manifest(settings)?;
+    let rank=cp_env_usize("H3_CP_RANK",0)?;
+    if rank>=manifest.world_size{return Err("CP rank outside weight shard world".into());}
+    let (jobs,pieces)=if let Some(wanted)=settings.get("slices_sha256") {
+        let raw=crate::startup_trace::read(root.join("slices.json"))?;
+        if Some(crate::integrity::digest(&raw).as_str())!=wanted.as_str(){return Err("DiT shard slices changed".into());}
+        let slices:crate::weight_shards::Slices=serde_json::from_slice(&raw)?;
+        let (mut jobs,mut pieces)=(vec![],vec![]);
+        for piece in slices.rank(&manifest,&digest,rank)? {
+            jobs.push(crate::weight_loader::Job::slice(weights_root,&piece.file,piece.offset,piece.bytes,
+                piece.sha256.clone(),piece.file_bytes)?);
+            pieces.push((piece.group,piece.dest));
+        }
+        (jobs,Some(pieces))
+    }else{
+        (manifest.groups.iter().map(|g|{let s=&g.ranks[rank];
+            crate::weight_loader::Job::new(&root,&s.file,s.bytes,Some(s.sha256.clone()))})
+            .collect::<std::result::Result<Vec<_>,String>>()?,None)
+    };
+    Ok((jobs,pieces,digest))
+}
+/// This rank's physical shards (one per group): their count and bytes, the inventory the framework
+/// declares for a CP rank (AuroraV3 boreal_models.h3_preload_plan).
+pub(crate) fn rank_shard_extent(model:&Value)->Result<(usize,usize)> {
+    let (_,manifest,_)=shard_manifest(&model["weight_sharding"])?;
+    let rank=cp_env_usize("H3_CP_RANK",0)?;
+    if rank>=manifest.world_size{return Err("CP rank outside weight shard world".into());}
+    Ok((manifest.groups.len(),manifest.groups.iter().map(|g|g.ranks[rank].bytes).sum()))
+}
 impl ShardReaders {
-    pub(crate) fn start(model:&Value,weights_root:&Path)->Result<Option<Self>> {
+    /// `cached`: the bytes come from the pinned host cache (real-time switching), which reads only
+    /// what it misses; no reader starts here.
+    pub(crate) fn start(model:&Value,weights_root:&Path,cached:bool)->Result<Option<Self>> {
         let Some(config)=crate::weight_loader::Config::from_env()? else {return Ok(None)};
         let _trace=crate::startup_trace::Span::new("dit_shard_reader_start","",0);
-        let settings=&model["weight_sharding"];
-        let (root,manifest,digest)=shard_manifest(settings)?;
-        let rank=cp_env_usize("H3_CP_RANK",0)?;
-        if rank>=manifest.world_size{return Err("CP rank outside weight shard world".into());}
-        let (jobs,pieces)=if let Some(wanted)=settings.get("slices_sha256") {
-            let raw=crate::startup_trace::read(root.join("slices.json"))?;
-            if Some(crate::integrity::digest(&raw).as_str())!=wanted.as_str(){return Err("DiT shard slices changed".into());}
-            let slices:crate::weight_shards::Slices=serde_json::from_slice(&raw)?;
-            let (mut jobs,mut pieces)=(vec![],vec![]);
-            for piece in slices.rank(&manifest,&digest,rank)? {
-                jobs.push(crate::weight_loader::Job::slice(weights_root,&piece.file,piece.offset,piece.bytes,
-                    piece.sha256.clone(),piece.file_bytes)?);
-                pieces.push((piece.group,piece.dest));
-            }
-            (jobs,Some(pieces))
-        }else{
-            (manifest.groups.iter().map(|g|{let s=&g.ranks[rank];
-                crate::weight_loader::Job::new(&root,&s.file,s.bytes,Some(s.sha256.clone()))})
-                .collect::<std::result::Result<Vec<_>,String>>()?,None)
-        };
-        Ok(Some(Self{pool:crate::weight_loader::ReaderPool::start(jobs,config)?,config,manifest_sha256:digest,pieces}))
+        let (jobs,pieces,digest)=rank_shard_jobs(model,weights_root)?;
+        let pool=if cached {None}else{Some(crate::weight_loader::ReaderPool::start(jobs.clone(),config)?)};
+        Ok(Some(Self{pool,jobs,config,manifest_sha256:digest,pieces}))
     }
 }
 struct ShardedWeights {
@@ -151,17 +169,26 @@ impl ShardedWeights {
             let _trace=crate::startup_trace::Span::new("dit_shard_upload",if readers.pieces.is_some(){"slices"}else{"files"},0);
             let sizes=manifest.groups.iter().map(|g|g.ranks[rank].bytes).collect::<Vec<_>>();
             let buffers=arena.alloc_model_tensors(&sizes)?;
-            let mut upload=crate::weight_loader::device::Upload::new(arena.stream,readers.config)?;
-            match &readers.pieces {
-                Some(pieces)=>{
-                    // The slices cover every tensor byte; the alignment gaps between them are zero.
-                    for buffer in &buffers {cuda(unsafe{cudaMemsetAsync(buffer.ptr,0,buffer.bytes,arena.stream)})?;}
-                    unsafe{readers.pool.consume_upload(&mut upload,|i,offset|{let (group,dest)=pieces[i];
-                        buffers[group].ptr.cast::<u8>().add(dest+offset).cast()})}?;
-                },
-                None=>unsafe{readers.pool.consume_upload(&mut upload,|i,offset|buffers[i].ptr.cast::<u8>().add(offset).cast())}?,
+            // The slices cover every tensor byte; the alignment gaps between them are zero.
+            if readers.pieces.is_some() {
+                for buffer in &buffers {cuda(unsafe{cudaMemsetAsync(buffer.ptr,0,buffer.bytes,arena.stream)})?;}
             }
-            upload.finish()?;
+            if let Some(mut pool)=readers.pool.take() {
+                let mut upload=crate::weight_loader::device::Upload::new(arena.stream,readers.config)?;
+                match &readers.pieces {
+                    Some(pieces)=>unsafe{pool.consume_upload(&mut upload,|i,offset|{let (group,dest)=pieces[i];
+                        buffers[group].ptr.cast::<u8>().add(dest+offset).cast()})}?,
+                    None=>unsafe{pool.consume_upload(&mut upload,|i,offset|buffers[i].ptr.cast::<u8>().add(offset).cast())}?,
+                }
+                upload.finish()?;
+            }else{
+                let destinations:Vec<*mut c_void>=match &readers.pieces {
+                    Some(pieces)=>pieces.iter().map(|&(group,dest)|unsafe{buffers[group].ptr.cast::<u8>().add(dest).cast()}).collect(),
+                    None=>buffers.iter().map(|b|b.ptr).collect(),
+                };
+                let report=unsafe{crate::host_cache::upload(&readers.jobs,&destinations,arena.stream,false)}?;
+                eprintln!("native weight shards pinned cache load: {report}");
+            }
             Some(buffers.into_iter())
         }else{None};
         // A communicator that formed during the upload is joined only now, before the gather

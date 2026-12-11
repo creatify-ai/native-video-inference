@@ -166,7 +166,7 @@ native = (
 downloader = modal.Image.debian_slim(python_version="3.12").uv_pip_install("huggingface_hub")
 if REPO:  # this repository: the whole workspace for Cargo, the core runtime for checkpoint hashing
     native = native.add_local_dir(REPO, "/opt/native-video-inference", copy=True, ignore=[
-        ".git", ".git/**", "target", "target/**", ".venv", ".venv/**", "**/__pycache__/**",
+        ".git", ".git/**", "target", "target/**", ".venv", ".venv/**", "**/__pycache__/**", "examples/**",
         # Outputs and inputs saved next to the checkout would otherwise change the image and rebuild it.
         "**/*.mp4", "**/*.wav", "**/*.png", "**/*.jpg", "**/*.jpeg", "traces/**"])
     downloader = downloader.add_local_dir(REPO / "core_infra/runtime",

@@ -132,7 +132,7 @@ impl CfgWorker{
                     Command::Configure(grid,context,bytes,rows,clip,clip_bytes,y,y_bytes,split,to)=>
                         reply!(to,state.configure(grid,context,bytes,rows,clip,clip_bytes,y,y_bytes,split)),
                     Command::Forward(latent,t,out,ready,to)=>reply!(to,state.forward(latent,t,out,ready)),
-                    Command::Retire(to)=>reply!(to,state.release_request().and_then(|_|state.session.retire_predictors())),
+                    Command::Retire(to)=>reply!(to,state.release_request().and_then(|_|state.session.retire_predictors(None))),
                     Command::Evict(to)=>reply!(to,state.release_request().and_then(|_|state.session.evict())),
                     Command::Audit(to)=>reply!(to,state.session.audit()),Command::Status(to)=>reply!(to,state.status()),
                     Command::Stop=>break,

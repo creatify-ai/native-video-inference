@@ -120,6 +120,25 @@ LTX 2.5 的权重在 Hugging Face 上是 gated 的。先在 [Lightricks/LTX-2.5]
 
 用 `--prompt` 传入你自己的输入（Wan 和 LTX 再加 `--image`，H3 加 `--first-frame`），用 `--gpus 2` 在两张 B200 上运行其中任何一个；各模型的 README 列出了它的选项、固定版本、支持的分辨率和帧数，以及 GPU 要求。
 
+## 实时切换模型
+
+一个容器可以同时服务 MiniMax H3（FL2VA 和 Ref2VA）、Wan 2.1 和 LTX 2.5，在相邻两个请求之间切换模型。先用相同的 Volume 设置和 `--gpus` 把每个模型自己的示例跑一次；这个示例读取它们准备好的权重：
+
+```sh
+modal run examples/modal/switch.py --quick
+```
+
+每组 GPU 由一个原生进程计算所有请求：H3 的 DiT 服务进程，它同时承载 Wan 和 LTX 的原生后端，并把每个模型的权重放在 pinned 主机内存里。一个请求解码视频时，调度器（[`core_infra/runtime/resident_service.py`](core_infra/runtime/resident_service.py)）释放这个模型之后用不到的部分，把下一个请求的模型（43–108 GB）拷进这块显存，所以下一个请求开始得和模型已经在 GPU 上时差不多快。下表是切换比同模型请求多花的、到第一个 DiT step 的时间，`--quick`（2 个采样步）两轮的中位数，2026-12-10 测：
+
+| 切换 | 一张 B200 | 两张 B200 |
+| --- | ---: | ---: |
+| Ref2VA → LTX 2.5 | +96 ms | +72 ms |
+| LTX 2.5 → Wan 2.1 | +162 ms | +189 ms |
+| Wan 2.1 → FL2VA | +2 ms | +12 ms |
+| FL2VA → Ref2VA | +185 ms | −18 ms |
+
+在一张 B200 上我们跑了四个模型之间全部 12 个方向（四种顺序），各方向的中位数在 −59 到 +186 ms 之间。原始输出每次重复都逐位相同。LTX 和 FL2VA 的视频与它们各自示例的输出逐字节相同。Wan 的不同：同一个容器里所有模型都用 LTX 的 CUDA 库（CUDA 13.2、cuBLAS 13.4、cuDNN 9.24），而 Wan 与参考实现逐位一致只在它自己固定的版本下成立。容器里每个模型的第一个请求要 2–25 s 才到第一个 DiT step，因为它第一次用到自己的 kernel。设计见 [`switching/`](switching/__init__.py)，选项见 [`examples/modal/switch.py`](examples/modal/switch.py)。
+
 ## 与 SGLang 和 vLLM-Omni 对比
 
 <picture>

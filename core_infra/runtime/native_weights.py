@@ -491,8 +491,11 @@ class NativeWeightBackend:
         actual=inventory.get('components')
         partial=operation=='prefetch' and selected_components is not None and value.get('gpu_prepare_complete') is False
         expected_names={c.name for c in plan.components}
+        # A partial copy whose components another GPU keeps (NVI's two-GPU H3 keeps Qwen on its
+        # first GPU) leaves the other ranks nothing to report; the upload total below stays zero.
+        nothing_selected=partial and not selected_components
         if (type(actual) is not list or any(type(row) is not dict for row in actual) or
-                not actual or len({r.get('name') for r in actual})!=len(actual)):
+                not actual and not nothing_selected or len({r.get('name') for r in actual})!=len(actual)):
             raise RuntimeError('native preload inventory omits or duplicates components')
         rows={row['name']:row for row in actual}
         if set(rows)!=expected_names and not (partial and set(rows)==set(selected_components)):
