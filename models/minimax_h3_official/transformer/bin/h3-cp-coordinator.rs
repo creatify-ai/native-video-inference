@@ -53,7 +53,68 @@ fn fan_out(ranks:&mut Ranks,calls:Vec<Vec<String>>,timeout:Duration)->Result<Vec
     for thread in threads{let _=thread.join();}
     result?;Ok(replies)
 }
+fn host_extents(details:&Value)->Result<(u64,u64)>{
+    let pinned=details["host_pinned_bytes"].as_u64().ok_or("CP host pinned extent missing")?;
+    let resident=match details.get("host_resident_bytes"){
+        None=>pinned,Some(value)=>value.as_u64().ok_or("CP host resident extent invalid")?,
+    };
+    if resident<pinned{return Err("CP host pinned extent exceeds retained RAM".into());}
+    Ok((pinned,resident))
+}
+/// Real-time switching (AuroraV3 minimax_h3 h3-cp-coordinator): one `backend h3` reply per rank,
+/// summed host extents, and each rank's own receipt for the framework's per-GPU verification.
+fn backend_host_response(replies:Vec<Value>)->Result<Value>{
+    if replies.is_empty(){return Err("CP backend rank responses missing".into());}
+    let mut devices=Vec::new();let(mut pinned,mut resident)=(0u64,0u64);
+    for reply in &replies{
+        let mut details=reply["details"].clone();
+        let(local_pinned,local_resident)=host_extents(&details)?;
+        pinned=pinned.checked_add(local_pinned).ok_or("CP host pinned extent overflow")?;
+        resident=resident.checked_add(local_resident).ok_or("CP host resident extent overflow")?;
+        details["host_resident_bytes"]=json!(local_resident);devices.push(details);
+    }
+    let mut response=replies[0].clone();
+    response["details"]["host_pinned_bytes"]=json!(pinned);
+    response["details"]["host_resident_bytes"]=json!(resident);
+    if devices[0].get("preload_inventory").is_some(){
+        let uploaded=devices.iter().try_fold(0u64,|total,d|total.checked_add(d["device_bytes_uploaded"].as_u64().ok_or("CP uploaded extent missing")?).ok_or("CP uploaded extent overflow"))?;
+        response["details"]["rank_receipts"]=json!(devices);
+        response["details"]["device_bytes_uploaded"]=json!(uploaded);
+    }
+    response["details"]["devices"]=json!(devices);
+    response["details"]["all_ranks_completed"]=json!(true);
+    Ok(response)
+}
 fn distributed_request(ranks:&mut Ranks,args:Vec<String>,timeout:Duration)->Result<Value> {
+    if args.len()==1 && args[0]=="device-info" {
+        let world=ranks.sockets.len();let replies=fan_out(ranks,vec![args;world],timeout)?;
+        let mut response=replies[0].clone();
+        let devices=replies.iter().map(|r|r["details"].clone()).collect::<Vec<_>>();
+        response["details"]["transaction_idle"]=json!(devices.iter().all(|d|d["transaction_idle"]==true));
+        // One conservative per-device capacity, never sum free memory across GPUs.
+        response["details"]["device_free_bytes"]=json!(devices.iter().map(|d|d["device_free_bytes"].as_u64().unwrap_or(0)).min().unwrap_or(0));
+        response["details"]["primary_reclaimable_bytes"]=json!(devices.iter().map(|d|d["primary_reclaimable_bytes"].as_u64().unwrap_or(0)).min().unwrap_or(0));
+        response["details"]["devices"]=json!(devices);return Ok(response);
+    }
+    if args.len()==3 && (args[0]=="backend" || args[0]=="backend-select") {
+        if args[1]=="h3" {
+            let world=ranks.sockets.len();let replies=fan_out(ranks,vec![args;world],timeout)?;
+            let response=backend_host_response(replies);
+            if response.is_err(){ranks.stop();}
+            return response;
+        }
+        if args[0]=="backend-select" {
+            // Quiesce and release every H3 rank before a multi-device backend
+            // prepares its weights inside the existing primary rank process.
+            let world=ranks.sockets.len();
+            let eviction=vec!["backend".into(),"h3".into(),"{\"op\":\"evict\"}".into()];
+            fan_out(ranks,vec![eviction;world],timeout)?;
+        }
+        // Wan and LTX run inside rank 0's process, their second GPU on a peer thread there.
+        let mut local=args;local[0]="backend".into();
+        let response=request_rank(ranks.sockets[0].clone(),local,timeout).map_err(|e|format!("primary backend: {e}"))?;
+        ranks.check_alive()?;return Ok(response);
+    }
     if args.len()==4&&args[0]=="preload" {
         // Every rank loads its own shards; rank 0 answers for the group.
         let world=ranks.sockets.len();

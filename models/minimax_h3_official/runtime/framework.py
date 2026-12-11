@@ -1,4 +1,5 @@
 """Official-model callbacks over the one shared Rust startup executor."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -14,9 +15,36 @@ from . import conditioning, preparation
 from .startup import components
 
 
+def owner_environment(config, environment, root, logs):
+    """The environment an H3 session starts its component owners with."""
+    parallel = config.get('runtime', {}).get('context_parallel')
+    world = parallel['world'] if parallel else 1
+    # The video decoder stays on the first GPU: splitting its tiles builds its program once
+    # per GPU, one after the other, which costs more than it saves at these sizes.
+    value = dict(environment, H3_CP_WORLD=str(world), H3_CP_RANK='0', H3_VIDEO_VAE_WORLD_SIZE='1')
+    if parallel:
+        # The DiT owner is the CP coordinator: it starts one DiT rank per GPU, each reading its
+        # weight shards as slices of the DiT package.
+        value.update(H3_CP_RANK_PROGRAM=config['programs']['dit'], H3_DIT_SHARDS=parallel['shards'],
+            H3_DIT_SHARDS_SHA256=parallel['manifest_sha256'], H3_DIT_SHARD_SLICES_SHA256=parallel['slices_sha256'],
+            H3_CP_RANK_LOG_DIR=str(logs))
+    value.setdefault('NATIVE_CORE_READ_LAZY_ZEROED', '1')
+    # Qwen builds the first request's plans beside its weight load, not after it.
+    value['H3_QWEN_STARTUP_HINT_FILE'] = str(Path(root) / 'qwen-startup-shape.json')
+    if config.get('runtime', {}).get('backend_plans'):
+        value.update(H3_CUDNN_PLAN_CACHE_MODE='read', H3_CUDNN_PLAN_CACHE_DIR=str(Path(root) / 'backend-plans'))
+    return value
+
+
 class FrameworkH3Runtime:
-    def __init__(self, config):
+    def __init__(self, config, borrowed=None, shared=None):
+        """`borrowed`: {component: running owner} used instead of starting that component, such as
+        the real-time switching owner as the DiT. The session never stops a borrowed owner.
+        `shared`: owners several sessions use, one process per identical component (`shares`,
+        `owner`, `cached`, `completed`); a cached component is not preloaded again."""
         self.config = config
+        self.borrowed = dict(borrowed or {})
+        self.shared = shared
         self.options = config.get('runtime', {})
         if self.options.get('startup_engine', 'framework') != 'framework':
             raise ValueError('official H3 requires the shared framework startup executor')
@@ -72,25 +100,19 @@ class FrameworkH3Runtime:
         self.root = Path(self.directory.name)
         self.logs = self.output / 'startup'
         self.logs.mkdir()
-        parallel = self.options.get('context_parallel')
-        world = parallel['world'] if parallel else 1
-        # The video decoder stays on the first GPU: splitting its tiles builds its program once
-        # per GPU, one after the other, which costs more than it saves at these sizes.
-        self.environment = dict(environment, H3_CP_WORLD=str(world), H3_CP_RANK='0', H3_VIDEO_VAE_WORLD_SIZE='1')
-        if parallel:
-            # The DiT owner is the CP coordinator: it starts one DiT rank per GPU, each reading its
-            # weight shards as slices of the DiT package.
-            self.environment.update(H3_CP_RANK_PROGRAM=self.config['programs']['dit'], H3_DIT_SHARDS=parallel['shards'],
-                H3_DIT_SHARDS_SHA256=parallel['manifest_sha256'], H3_DIT_SHARD_SLICES_SHA256=parallel['slices_sha256'],
-                H3_CP_RANK_LOG_DIR=str(self.logs))
-        self.environment.setdefault('NATIVE_CORE_READ_LAZY_ZEROED', '1')
-        # Qwen builds the first request's plans beside its weight load, not after it.
-        self.environment['H3_QWEN_STARTUP_HINT_FILE'] = str(self.root / 'qwen-startup-shape.json')
-        if self.options.get('backend_plans'):
-            self.environment.update(H3_CUDNN_PLAN_CACHE_MODE='read',
-                                    H3_CUDNN_PLAN_CACHE_DIR=str(self.root / 'backend-plans'))
+        self.environment = owner_environment(self.config, environment, self.root, self.logs)
         self.input_names, self.has_video_reference = inputs, has_video
         self.declaration = components(self.config, inputs, has_video, self.root)
+        shared = {}
+        if self.shared is not None:
+            # A shared owner another session already loaded keeps its weights: no file read-ahead.
+            self.declaration = tuple(replace(c, prefetch=None, prefetch_workers=None)
+                                     if self.shared.shares(c) and self.shared.cached(c) is not None else c
+                                     for c in self.declaration)
+            by_name = {c.name: c for c in self.declaration}
+            shared = dict(cached=lambda c: self.shared.cached(c) if self.shared.shares(c) else None,
+                          completed=lambda name, report: self.shared.completed(by_name[name], report)
+                          if self.shared.shares(by_name[name]) else None)
         library = (self.options.get('startup_library') or os.environ.get('NATIVE_STARTUP_LIBRARY')
                    or str(Path(self.config['programs']['dit']).parent / 'libnative_core_infra.so'))
         try:
@@ -98,7 +120,7 @@ class FrameworkH3Runtime:
                 library=library, library_sha256=self.options.get('startup_library_sha256'),
                 owner_factory=self._owner, workers=8,
                 reader_budget_mib=self.options.get('reader_budget_mib', 6144),
-                timeout=self.config.get('request_timeout_s', 900))
+                timeout=self.config.get('request_timeout_s', 900), **shared)
             self.group, self.owners = self.startup.group, self.startup.owners
             self.startup.start()
             self.backend_future = self.startup.static['backend']
@@ -107,6 +129,10 @@ class FrameworkH3Runtime:
             raise
 
     def _owner(self, component, environment, group):
+        if component.name in self.borrowed:
+            return self.borrowed[component.name]
+        if self.shared is not None and self.shared.shares(component):
+            return self.shared.owner(component, environment)
         return group.owner(component.program, self.root / (component.name + '.sock'), environment,
             self.logs / (component.name + '.log'), timeout=self.config.get('request_timeout_s', 900),
             sha256=component.program_sha256)

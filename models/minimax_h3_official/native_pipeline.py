@@ -54,12 +54,22 @@ class MiniMaxH3Pipeline:
             return self._run(request, output_dir, runtime)
 
     @contextmanager
-    def session(self):
-        """Keep native weights resident across serialized complete requests."""
-        with H3Runtime(self.config) as runtime:
+    def session(self, borrowed=None, shared=None):
+        """Keep native weights resident across serialized complete requests.
+
+        `borrowed`: {component: running owner} the session uses instead of starting it.
+        `shared`: owners sessions share, one process per identical component (runtime/framework.py)."""
+        with H3Runtime(self.config, borrowed=borrowed, shared=shared) as runtime:
             yield _Session(self, runtime)
 
-    def _run(self, request, output_dir, runtime):
+    def environment(self):
+        """The environment of every native stage and component owner of this pipeline."""
+        environment = dict(os.environ, **self.config.get('environment', {}))
+        library_dirs = sorted({str(Path(program).absolute().parent) for program in self.config['programs'].values()})
+        environment['LD_LIBRARY_PATH'] = ':'.join([*library_dirs, environment.get('LD_LIBRARY_PATH', '')])
+        return environment
+
+    def _run(self, request, output_dir, runtime, after_transformer=None):
         request = dict(request)
         request.setdefault('attention_backend', self.config.get('attention_backend', 'subblock_sparse_attn'))
         if request['attention_backend'] not in ('subblock_sparse_attn', 'torch_cudnn_sdpa'):
@@ -88,9 +98,7 @@ class MiniMaxH3Pipeline:
         root.mkdir(parents=True, exist_ok=False)
         (root / 'prompt.txt').write_text(request['prompt'])
         programs, models = self.config['programs'], self.config['models']
-        environment = dict(os.environ, **self.config.get('environment', {}))
-        library_dirs = sorted({str(Path(program).absolute().parent) for program in programs.values()})
-        environment['LD_LIBRARY_PATH'] = ':'.join([*library_dirs, environment.get('LD_LIBRARY_PATH', '')])
+        environment = self.environment()
         stages = []
         started = time.monotonic()
         runtime.start(root, environment, request)
@@ -130,6 +138,8 @@ class MiniMaxH3Pipeline:
                 'generate', str(nfe), str(p('request'))]
         reply = runtime.invoke('dit', args)
         stages.append({'name': 'transformer', 'seconds': time.monotonic() - begin, 'native': reply})
+        if after_transformer is not None:
+            after_transformer(reply)
         if self.partition == 'ref2va':
             manifest = json.loads(p('request/manifest.json').read_bytes())
             descriptor = {'target': dict(request, num_frames=frames),
@@ -204,12 +214,13 @@ class _Session:
         self.pipeline, self.runtime = pipeline, runtime
         self.lock = threading.Lock()
 
-    def run(self, request, output_dir):
+    def run(self, request, output_dir, after_transformer=None):
+        """`after_transformer(reply)` runs once the DiT has finished, before unpacking and decoding."""
         with self.lock:
             if self.runtime.closed:
                 raise RuntimeError('H3 session is closed')
             try:
-                return self.pipeline._run(request, output_dir, self.runtime)
+                return self.pipeline._run(request, output_dir, self.runtime, after_transformer)
             except BaseException:
                 self.runtime.close()
                 raise

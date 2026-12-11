@@ -16,6 +16,16 @@ pinned commit. It is built for cold start: a fresh container reaches its first D
 6–9 s at P50 while reading 47–96 GB of weights, and warm requests run on the same level as SGLang
 and vLLM-Omni.
 
+- **[2026/12] A different model on every request.** One container serves MiniMax H3, Wan 2.1 and
+  LTX 2.5 and picks the model per request. While a request decodes, the next request's model
+  (43–108 GB) is copied to the GPU, so a switch adds under 200 ms to the first DiT step.
+  [Real-time model switching](#real-time-model-switching)
+- **[2026/11] About 10× faster cold start.** A fresh B200 container reaches its first DiT step in
+  about 7 s, against 65–75 s for SGLang Diffusion and vLLM-Omni. On our production traffic, that
+  cuts idle GPU time by 84%.
+  [Blog post](https://creatify-ai.github.io/native-video-inference/blog-cold-start.html) ·
+  [Cold start](#cold-start)
+
 | Model | Task | Directory | Modal example |
 | --- | --- | --- | --- |
 | [MiniMax H3](models/minimax_h3_official/README.md) | First/last frame to video+audio (FL2VA), reference to video+audio (Ref2VA) | `models/minimax_h3_official` | [`examples/modal/h3.py`](examples/modal/h3.py) |
@@ -183,6 +193,41 @@ Modal (`modal secret create huggingface HF_TOKEN=hf_...`) and run
 Pass your own input with `--prompt` (and `--image` for Wan, `--first-frame` for H3, `--image` for
 LTX), and `--gpus 2` to run any of them on two B200s; each model README lists its options, pinned
 versions, supported geometry and GPU requirements.
+
+## Real-time model switching
+
+One container can serve MiniMax H3 (FL2VA and Ref2VA), Wan 2.1 and LTX 2.5 and switch models
+from one request to the next. Run each model's example once first, with the same Volume settings
+and `--gpus`; this example reads the weights they prepare:
+
+```sh
+modal run examples/modal/switch.py --quick
+```
+
+One native process per GPU set computes every request: H3's DiT server, which also hosts Wan's and
+LTX's native backends. It keeps every model's weights in pinned host memory. While a request
+decodes its video, the scheduler ([`core_infra/runtime/resident_service.py`](core_infra/runtime/resident_service.py))
+frees what that model will not use again and copies the next request's model (43–108 GB) into that
+memory, so the next request starts about as fast as a request to the model already on the GPU.
+Extra time to the first DiT step of a switch over such a request, median of two rounds with
+`--quick` (2 sampling steps), on 2026-12-10:
+
+| Switch | One B200 | Two B200s |
+| --- | ---: | ---: |
+| Ref2VA → LTX 2.5 | +96 ms | +72 ms |
+| LTX 2.5 → Wan 2.1 | +162 ms | +189 ms |
+| Wan 2.1 → FL2VA | +2 ms | +12 ms |
+| FL2VA → Ref2VA | +185 ms | −18 ms |
+
+On one B200 we ran all twelve directions between the four (four orders); their medians range from
+−59 to +186 ms. Raw outputs repeat bit for bit. LTX's and FL2VA's videos equal those of their own
+examples byte for byte. Wan's do not: in one container every model uses LTX's CUDA libraries (CUDA
+13.2, cuBLAS 13.4, cuDNN 9.24), and Wan's parity with its reference holds for its own pins. A
+model's first request in a container takes 2–25 s to its first DiT step, as it first uses its
+kernels. [`switching/`](switching/__init__.py) describes the design,
+[`examples/modal/switch.py`](examples/modal/switch.py) its options, and
+[the architecture guide](docs/architecture.md#real-time-model-switching) what each model declares:
+the order its components are copied in, when the next model may copy, and what it releases.
 
 ## Compared with SGLang and vLLM-Omni
 

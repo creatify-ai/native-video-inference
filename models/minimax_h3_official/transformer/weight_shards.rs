@@ -195,9 +195,15 @@ impl Slices {
     }
 }
 
+thread_local! {static SELECTED:std::cell::RefCell<Option<serde_json::Value>>=const {std::cell::RefCell::new(None)};}
+/// A switching owner's rank loads the CP package of the selection it is preparing
+/// (weight_residency.rs Selection::shards) instead of its process's H3_DIT_SHARDS.
+pub fn select(package:Option<serde_json::Value>) {SELECTED.with(|cell|*cell.borrow_mut()=package);}
+
 /// The CP package a rank process was given: H3_DIT_SHARDS (its directory) with the SHA-256 of its
 /// manifest.json and, if the shards are read as slices, of its slices.json.
 pub fn configured() -> Result<Option<serde_json::Value>> {
+    if let Some(selected)=SELECTED.with(|cell|cell.borrow().clone()) {return Ok(Some(selected));}
     let Some(root)=std::env::var_os("H3_DIT_SHARDS") else {return Ok(None)};
     let digest=|name:&str|->Result<Option<String>> {match std::env::var(name) {
         Ok(value) if integrity::valid_sha(&value)=>Ok(Some(value)),

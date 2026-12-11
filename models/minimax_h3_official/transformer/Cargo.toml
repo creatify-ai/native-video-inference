@@ -8,6 +8,8 @@ autobins = false
 [features]
 default = []
 cuda = ["dep:h3_router", "native-core-infra/cuda"]
+# Host other models' native backends (NATIVE_BACKENDS_MANIFEST) inside the DiT owner process.
+external-backends = ["cuda"]
 
 [dependencies]
 native-core-infra = { path = "../../../core_infra" }

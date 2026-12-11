@@ -7,8 +7,10 @@ copy completion, cancellation, handoff and native process identity.
 import asyncio
 from concurrent.futures import Future
 from contextlib import contextmanager
+import contextvars
 from dataclasses import dataclass
 import json
+import os
 import threading
 import time
 import uuid
@@ -17,6 +19,65 @@ try:
     from .weight_prefetch import DecodeWindow, Ticket, WeightPrefetchBroker
 except ImportError:
     from weight_prefetch import DecodeWindow, Ticket, WeightPrefetchBroker
+
+
+# Bound while one admitted request owns the serial head (see native_released).
+_native_released = contextvars.ContextVar('resident_native_released', default=None)
+
+
+def native_released():
+    """The calling request no longer uses the native owner; admit its successor.
+
+    A base service calls this from any thread once its GPU work is complete: the
+    native lock is released and the output is verified in host memory. Only
+    host-only delivery, such as an S3 upload, may follow, and its failure no
+    longer retires the owner. Outside an admitted request this does nothing.
+    """
+    release = _native_released.get()
+    if release is not None:
+        release()
+
+
+class _SerialHead:
+    """One request's hold on ResidentModelService.lock, released exactly once."""
+
+    def __init__(self, router, item, loop):
+        self.router, self.item, self.loop = router, item, loop
+        self.held, self.released_early = True, False
+        self.released_ns = None
+
+    def release_threadsafe(self):
+        try:
+            self.loop.call_soon_threadsafe(self.release_native)
+        except RuntimeError:
+            pass  # The loop is closing; the request's own exit releases the head.
+
+    def release_native(self):
+        """Retire this request's ticket and admit the successor (event loop only)."""
+        router, item = self.router, self.item
+        if not self.held:
+            return
+        with router.ticket_lock:
+            if router.active is not item:
+                return
+            # The same retirement the request's exit performs, in the same order,
+            # before the successor can run: it never sees this ticket as alive.
+            item['alive'] = False
+            if router.broker is not None:
+                router.broker.cancel(item['ticket'].request_id)
+            router.tickets.pop(item['ticket'].request_id, None)
+            router.active = None
+            router.window_phase = router.window_geometry = None
+            router._cancellation = None
+            router.loading = False
+        self.released_early = True
+        self.close()
+
+    def close(self):
+        if self.held:
+            self.held = False
+            self.released_ns = time.monotonic_ns()
+            self.router.lock.release()
 
 
 @dataclass
@@ -649,6 +710,21 @@ class ResidentModelService:
                 self.active['decode_weights_released']=True
                 info = self.native_owner.establish_identity()
             target=self.broker.backends[successor['ticket'].model.family]
+            # A target that releases every foreign auxiliary at its serial head
+            # (requires_idle_auxiliary_release) would release the source's once
+            # this request ends. After the source has retired its primary for
+            # this decode, its auxiliary has no further use here: release it now,
+            # so the target's copy can use that memory while the source decodes.
+            if (info['transaction_idle'] and successor['ticket'].model.family!=source.family and
+                    self.active.get('decode_weights_released') and not self.active.get('decode_auxiliary_released') and
+                    getattr(target,'requires_idle_auxiliary_release',False) and
+                    policy.allows(successor['ticket'].model.family,self.window_geometry)):
+                self.active['decode_auxiliary_released']=True
+                released=self.release_auxiliary(source)
+                self.broker.events.append(dict(event='decode_auxiliary_released',
+                    source_request_id=self.active['ticket'].request_id,
+                    request_id=successor['ticket'].request_id,released=released is not None))
+                info = self.native_owner.establish_identity()
             capacity=max(0,info['device_free_bytes']+max(0,info['primary_reclaimable_bytes']-(256<<20))-
                          policy.reserve_bytes)
             required=target.plan(successor['ticket']).device_bytes
@@ -863,7 +939,19 @@ class ResidentModelService:
             item = dict(ticket=Ticket(uuid.uuid4().hex, admitted.model), admitted=admitted,
                         adapter=adapter, alive=True, received=received_ns,admitted_ns=time.monotonic_ns())
             with self.ticket_lock:self.tickets[item['ticket'].request_id] = item
-            async with self.lock:
+            # Owner-independent input download overlaps the wait for the head.
+            # The model reuses what arrived; RESIDENT_INPUT_PREFETCH=0 disables it.
+            prefetch=getattr(adapter,'prefetch_inputs',None)
+            if prefetch is not None and os.environ.get('RESIDENT_INPUT_PREFETCH','1')!='0':
+                item['input_prefetch']=prefetch(admitted,checkpoint)
+            await self.lock.acquire()
+            # Held through weight handoff and native generation. A base that reports
+            # native_released() frees it before host-only delivery (S3 upload), so the
+            # successor's admission, input fetch and handoff overlap this request's
+            # upload instead of leaving the GPUs idle. RESIDENT_RELEASE_AFTER_NATIVE=0
+            # keeps the head until the request returns.
+            head = _SerialHead(self, item, asyncio.get_running_loop())
+            try:
                 dequeued_ns=time.monotonic_ns()
                 checkpoint()
                 if self.broken:raise RuntimeError('resident owner unavailable')
@@ -877,10 +965,16 @@ class ResidentModelService:
                 await self.owned(lambda:self.prepare_dispatch(item,checkpoint,handoff),cancellation)
                 self.loading = False
                 begun = time.monotonic_ns()
-                result = await self.generate_admitted(item,checkpoint,cancellation,handoff)
+                early = os.environ.get('RESIDENT_RELEASE_AFTER_NATIVE', '1') != '0'
+                token = _native_released.set(head.release_threadsafe) if early else None
+                try:result = await self.generate_admitted(item,checkpoint,cancellation,handoff)
+                finally:
+                    if token is not None:_native_released.reset(token)
                 if adapter.counts_separately:self.extra_requests += 1
+                head_ns = (head.released_ns if head.released_early else time.monotonic_ns())-begun
                 result.setdefault('timing', {}).update(weight_handoff=handoff,
                     active_request_seconds=(time.monotonic_ns()-begun)/1e9,
+                    serial_head_seconds=head_ns/1e9, serial_head_released_early=head.released_early,
                     queue_seconds=max(0,(begun-item['received'])/1e9))
                 result['native_owner'] = dict(self.native_owner.identity)
                 marker=result['timing'].get('first_dit_start')
@@ -890,6 +984,10 @@ class ResidentModelService:
                     result['timing'].update(first_dit_timing(marker,self.native_owner.identity,
                         received_ns,item['admitted_ns'],dequeued_ns,time.monotonic_ns()))
                 return result
+            finally:
+                # Same point as leaving `async with self.lock`: before failure
+                # handling below, which still owns an active (unreleased) request.
+                head.close()
         except RequestRejected as error:
             # Keep the RPC boundary compatible with clients that do not ship
             # this internal framework exception class.
@@ -906,6 +1004,7 @@ class ResidentModelService:
             raise
         finally:
             if item is not None:
+                if item.get('input_prefetch') is not None:item['input_prefetch'].close()
                 with self.ticket_lock:
                     item['alive'] = False
                     if self.broker is not None:self.broker.cancel(item['ticket'].request_id)

@@ -21,6 +21,8 @@ extern "C" {
                           output: *mut c_void, stream: Stream) -> c_int;
     fn infra_conv_error() -> *const c_char;
     fn infra_conv_destroy(context: *mut c_void) -> c_int;
+    fn infra_conv_workspace_bytes(context: *mut c_void) -> u64;
+    fn infra_conv_release_workspace(context: *mut c_void, stream: Stream) -> c_int;
 }
 
 /// Contiguous strides of `dims[..n]`.
@@ -46,6 +48,15 @@ impl Conv {
         let code = unsafe { infra_conv_forward(self.context, spec, input as *const c_void, weight as *const c_void,
                                                output as *mut c_void, stream) };
         if code != 0 { return Err(format!("cuDNN conv: {}", error()).into()); }
+        Ok(())
+    }
+}
+impl Conv {
+    /// Bytes of the cuDNN workspace this context holds (outside the caching pool).
+    pub fn workspace_bytes(&self) -> usize { unsafe { infra_conv_workspace_bytes(self.context) as usize } }
+    /// Frees the cuDNN workspace after `stream` drains; the next convolution allocates it again.
+    pub fn release_workspace(&self, stream: Stream) -> Result<()> {
+        if unsafe { infra_conv_release_workspace(self.context, stream) } != 0 { return Err(error().into()); }
         Ok(())
     }
 }

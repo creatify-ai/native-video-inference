@@ -11,7 +11,7 @@ impl Drop for HostWeights {
 }
 impl HostWeights {
     fn at(&self,offset:usize)->*mut c_void {unsafe{self.pointer.cast::<u8>().add(offset).cast()}}
-    fn capture(model:&Model)->Result<Self> {
+    fn layout(model:&Model)->Result<Self> {
         let owned:Vec<_>=model.arena.allocations.iter().map(|b|(b.ptr as usize,b.bytes)).collect();
         let views:Vec<_>=model.params.values().map(|b|(b.ptr as usize,b.bytes)).collect();
         let locations=crate::weight_loader::tensor_allocation_locations(&owned,&views)?;
@@ -26,7 +26,10 @@ impl HostWeights {
         }
         let shard_offset=bytes;let shard_bytes=model.text.as_ref().map_or(0,|t|t.region.bytes);
         bytes=bytes.checked_add(shard_bytes).ok_or("Qwen host bytes overflow")?;
-        let mut saved=Self{pointer:ptr::null_mut(),bytes,params,allocations,shard_offset,shard_bytes,allocation_seconds:0.0,copy_seconds:0.0};
+        Ok(Self{pointer:ptr::null_mut(),bytes,params,allocations,shard_offset,shard_bytes,allocation_seconds:0.0,copy_seconds:0.0})
+    }
+    fn capture(model:&Model)->Result<Self> {
+        let mut saved=Self::layout(model)?;let (bytes,shard_offset,shard_bytes)=(saved.bytes,saved.shard_offset,saved.shard_bytes);
         let allocated=Instant::now();
         cuda(unsafe{cudaHostAlloc(&mut saved.pointer,bytes.max(1),0)})?;
         saved.allocation_seconds=allocated.elapsed().as_secs_f64();let copying=Instant::now();
@@ -101,6 +104,18 @@ impl ConditionerServer {
             for allocation in &saved.allocations {
                 let buffer=restored_buffer(allocation.bytes)?;
                 model.arena.allocations[allocation.index]=buffer;
+            }
+            if let Some(text)=&mut model.text {
+                text.region=restored_buffer(saved.shard_bytes)?;
+                for slot in &mut text.slots {*slot=restored_buffer(slot.bytes)?;}
+                text.filled=[None;2];
+            }
+            // cudaMalloc may synchronize preceding device work. Finish all
+            // destination allocations before submitting any immutable H2D
+            // payload, so allocation cannot split the restore DMA into waits.
+            // Each allocation is already owned for failure cleanup.
+            for allocation in &saved.allocations {
+                let buffer=model.arena.allocations[allocation.index];
                 cuda(unsafe{cudaMemcpyAsync(buffer.ptr,saved.at(allocation.offset),allocation.bytes,1,model.arena.stream)})?;
             }
             for param in &saved.params {
@@ -109,10 +124,7 @@ impl ConditionerServer {
                 model.params.insert(param.name.clone(),buffer);
             }
             if let Some(text)=&mut model.text {
-                text.region=restored_buffer(saved.shard_bytes)?;
                 cuda(unsafe{cudaMemcpyAsync(text.region.ptr,saved.at(saved.shard_offset),saved.shard_bytes,1,model.arena.stream)})?;
-                for slot in &mut text.slots {*slot=restored_buffer(slot.bytes)?;}
-                text.filled=[None;2];
             }
             model.arena.sync()?;
             if let (Some(group),Some(text))=(self.group.as_ref(),model.text.as_mut()){text.map(group)?;}
@@ -120,7 +132,7 @@ impl ConditionerServer {
             self.offloaded=false;self.gpu_restore_count+=1;transferred=saved.bytes;
         }
         self.in_gpu=false;
-        Ok(json!({"component":"conditioner","model_load_count":1,"gpu_restore_count":self.gpu_restore_count,
+        let mut result=json!({"component":"conditioner","model_load_count":1,"gpu_restore_count":self.gpu_restore_count,
             "weights_and_handles_identity_sha256":self.identity,"request_wall_seconds":started.elapsed().as_secs_f64(),
             "parallel":self.group.as_ref().map(|g|json!({"world":g.world,"rank":g.rank})),
             "weight_transfer":{"operation":args[0],"offloaded":self.offloaded,"host_pinned_bytes":self.host_weights.as_ref().map_or(0,|h|h.bytes),
@@ -128,6 +140,38 @@ impl ConditionerServer {
                 "host_allocation_seconds":if (offload || prepare) && transferred>0{self.host_weights.as_ref().map_or(0.0,|h|h.allocation_seconds)}else{0.0},
                 "device_to_host_seconds":if (offload || prepare) && transferred>0{self.host_weights.as_ref().map_or(0.0,|h|h.copy_seconds)}else{0.0},
                 "seconds":started.elapsed().as_secs_f64(),"immutable_host_snapshot_reused":(offload || prepare) && transferred==0,
-                "gather_slots_copied":false,"model_files_reread":false,"gpu_restore_count":self.gpu_restore_count}}))
+                "gather_slots_copied":false,"model_files_reread":false,"gpu_restore_count":self.gpu_restore_count}});
+        {
+            result["owner_pid"]=json!(std::process::id());
+            result["owner_instance"]=json!(native_core_infra::process_identity::current());
+            // Cold Qwen weights stay live until the first offload captures them; the same layout proves residency.
+            let layout;let saved=match self.host_weights.as_ref() {Some(saved)=>saved,
+                None if args[0]=="restore" && !self.offloaded=>{layout=HostWeights::layout(model)?;&layout},
+                None=>return Err("Qwen immutable host snapshot missing".into())};
+            let count=saved.params.len()+usize::from(saved.shard_bytes>0);let payload=saved.bytes;
+            let uploaded=if args[0]=="restore"{transferred}else{0};
+            if uploaded!=0 && uploaded!=payload{return Err("Qwen restore uploaded an incomplete snapshot".into());}
+            let resident=if self.offloaded{0}else{payload};
+            let resident_count=if self.offloaded{0}else{count};
+            let uploaded_count=if uploaded>0{count}else{0};
+            let policy=crate::weight_loader::Config::from_env()?.ok_or("Qwen bounded reader policy missing")?;
+            let row=json!({"name":"conditioner","priority":0,
+                "manifest_sha256":self.fixed.as_ref().ok_or("Qwen fixed model identity missing")?["model_manifest_sha256"],
+                "tensor_count":count,"payload_bytes":payload,"host_ready":true,
+                "verified_tensor_count":count,"verified_payload_bytes":payload,
+                "device_uuid":native_core_infra::device_context::device_uuid(
+                    self.group.as_ref().map_or(0,|g|g.rank as i32)+std::env::var("H3_QWEN_FIRST_DEVICE").unwrap_or_else(|_|"0".into()).parse::<i32>()?).map_err(|e|e.to_string())?,
+                "reader_policy":{"workers":policy.workers,"chunk_bytes":policy.chunk_bytes,
+                    "pinned_slots":policy.pinned_slots,"budget_bytes":policy.budget_bytes},
+                "resident_tensor_count":resident_count,"resident_payload_bytes":resident,
+                "uploaded_tensor_count":uploaded_count,"uploaded_payload_bytes":uploaded,
+                "reused_tensor_count":resident_count-uploaded_count,"reused_payload_bytes":resident-uploaded,
+                "copy_complete":!self.offloaded});
+            result["preload_inventory"]=json!({"schema":"native-preload-inventory-v1","components":[row],
+                "dispatch_order":if uploaded>0{vec!["conditioner"]}else{Vec::<&str>::new()}});
+            result["device_uuid"]=result["preload_inventory"]["components"][0]["device_uuid"].clone();
+            result["device_bytes_uploaded"]=json!(uploaded);
+        }
+        Ok(result)
     }
 }

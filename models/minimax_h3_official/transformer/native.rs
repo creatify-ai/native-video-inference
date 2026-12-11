@@ -358,7 +358,10 @@ struct TraceReference {
 }
 
 include!("router_cache.rs");
-pub struct WarmLoadCache {dense:std::rc::Rc<Dense>,pool:std::rc::Rc<RequestPool>}
+/// What an evicted model leaves for its next load: the dense library and request pool, and a
+/// context-parallel rank's communicator. A communicator forms once per process: its NCCL unique
+/// ID cannot bootstrap a second one, and its direct-exchange mappings live until teardown.
+pub struct WarmLoadCache {dense:std::rc::Rc<Dense>,pool:std::rc::Rc<RequestPool>,cp_group:Option<std::rc::Rc<CpGroup>>}
 pub struct ResidentModel {
     // A recipe view borrows tensor pointers; keep their allocating arena alive.
     weight_owner:Option<std::rc::Rc<ResidentModel>>,
@@ -391,7 +394,11 @@ impl ResidentModel {
 }
 
 impl ResidentModel {
-    pub fn warm_load_cache(&self)->WarmLoadCache{WarmLoadCache{dense:self.dense.clone(),pool:self.pool.clone()}}
+    pub fn warm_load_cache(&self)->WarmLoadCache{
+        WarmLoadCache{dense:self.dense.clone(),pool:self.pool.clone(),cp_group:self.cp_group.clone()}
+    }
+    /// Device bytes of this model's own weight arena (freed when the model is dropped).
+    pub fn allocated_model_bytes(&self)->usize{self.arena.allocations.iter().map(|b|b.bytes).sum()}
     pub fn has_request_cache(&self)->bool{
         self.sharded.as_ref().is_some_and(|s|s.workspace.mode.cache() && s.cache.borrow().is_some())
     }
@@ -407,7 +414,7 @@ impl ResidentModel {
             files:&mut Vec<String>,prefetched:Option<crate::weight_loader::ReaderPool>,
             combined:Option<bool>,
             weight_owner:Option<std::rc::Rc<Self>>,shard_readers:Option<ShardReaders>,
-            pending:Option<PendingGroup>)->Result<std::rc::Rc<Self>> {
+            pending:Option<PendingGroup>,group:Option<std::rc::Rc<CpGroup>>)->Result<std::rc::Rc<Self>> {
         // Unsharded, `prefetched` reads the weights; sharded, the shards have their own readers
         // and `prefetched` reads the buffers every rank keeps whole.
         let mut prefetched=prefetched;
@@ -417,7 +424,9 @@ impl ResidentModel {
         let model_started = Instant::now();
         let owner=shared.or(weight_owner.as_deref());
         if owner.is_some() && pending.is_some(){return Err("a shared model already has its communicator".into());}
-        let mut cp_group=if let Some(other)=owner{other.cp_group.clone()}else if pending.is_some(){None}else{CpGroup::from_environment()?};
+        if group.is_some() && (owner.is_some() || pending.is_some()){return Err("a model has one communicator".into());}
+        let mut cp_group=if let Some(other)=owner{other.cp_group.clone()}else if group.is_some(){group}
+            else if pending.is_some(){None}else{CpGroup::from_environment()?};
         let mut model_arena=Arena::new()?;
         let weights_root=if let Some(shared)=manifest.get("shared_weights") {
             let path=PathBuf::from(shared["root"].as_str().ok_or("shared weights root missing")?);
@@ -507,9 +516,12 @@ impl ResidentModel {
         let sharded=manifest.get("weight_sharding").is_some();
         // A rank streaming its shards forms its communicator on a helper thread from here on,
         // through the reads and the upload; it does not depend on either.
-        let pending=if init && sharded && shared.is_none() {PendingGroup::start()?}else{None};
-        let shard_readers=if init && sharded {ShardReaders::start(&manifest,&source)?}else{None};
-        let prefetched=if init && sharded {
+        let warm_group=warm.as_ref().and_then(|w|w.cp_group.clone());
+        let pending=if init && sharded && shared.is_none() && warm_group.is_none() {PendingGroup::start()?}else{None};
+        // A switching rank keeps its shards and constants in the pinned host cache.
+        let cached=sharded && crate::host_cache::enabled()?;
+        let shard_readers=if init && sharded {ShardReaders::start(&manifest,&source,cached)?}else{None};
+        let prefetched=if init && sharded && !cached {
             if let Some(config)=crate::weight_loader::Config::from_env()? {
                 let jobs=manifest["buffers"].as_object().ok_or("model buffer map missing")?.values().map(|v|{
                     let spec=TensorSpec::parse(v).map_err(|e|e.to_string())?;
@@ -517,7 +529,7 @@ impl ResidentModel {
                 }).collect::<std::result::Result<Vec<_>,String>>()?;
                 Some(crate::weight_loader::ReaderPool::start(jobs,config)?)
             }else{None}
-        }else if init {
+        }else if init && !sharded {
             if let Some(config)=crate::weight_loader::Config::from_env()? {
                 let jobs=if combined {
                     crate::model_payload::Groups::parse(&manifest["weights"],&manifest["buffers"])?.jobs(&source,root)?
@@ -533,7 +545,7 @@ impl ResidentModel {
         let dense=if let Some(other)=&shared{other.dense.clone()}else if let Some(warm)=&warm{warm.dense.clone()}else{std::rc::Rc::new(Dense::load(dense_path)?)};
         let pool=shared.as_ref().map(|m|m.pool.clone()).or_else(||warm.as_ref().map(|w|w.pool.clone())).unwrap_or_else(||std::rc::Rc::new(RequestPool::new()));
         Self::load(root,&manifest,&bytes,dense,pool,shared.as_deref(),gather_capacity,&mut Vec::new(),prefetched,Some(combined),None,
-            shard_readers,pending)
+            shard_readers,pending,warm_group)
     }
     pub fn weight_identity(&self)->String {
         let mut entries=self.weights.iter().map(|(name,t)|(name,t.buffer.ptr as usize,t.buffer.bytes)).collect::<Vec<_>>();
@@ -895,7 +907,7 @@ impl Runtime {
             if model.root!=root{return Err("resident model root changed".into());}
             model
         }else{
-        ResidentModel::load(root,&manifest,&manifest_bytes,dense.clone(),request_pool,None,0,&mut files,None,None,None,None,None)?
+        ResidentModel::load(root,&manifest,&manifest_bytes,dense.clone(),request_pool,None,0,&mut files,None,None,None,None,None,None)?
 
         };
         let weights=resident_model.weights.clone();let buffers=resident_model.buffers.clone();
@@ -2334,6 +2346,8 @@ impl Runtime {
     }
     pub fn shared_model(&self)->std::rc::Rc<ResidentModel>{self.resident_model.clone()}
     pub fn model_identity(&self)->Result<String> {self.resident_model.identity()}
+    /// Device bytes of this request layout's own arena (freed when the layout is dropped).
+    pub fn allocated_request_bytes(&self)->usize{self.arena.allocations.iter().map(|b|b.bytes).sum()}
     pub fn sparse_attention_report(&self)->Result<Value> {sparse_attention_report()}
     pub fn sharding_report(&self)->Value {
         self.resident_model.sharded.as_ref().map_or_else(||json!({"enabled":false}),|s|s.report())

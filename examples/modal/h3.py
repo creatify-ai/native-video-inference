@@ -173,7 +173,7 @@ image = (
 if modal.is_local():
     image = image.add_local_dir(repository, SOURCE, copy=True, ignore=[
         '.git', '.git/**', 'target', 'target/**', '.venv', '.venv/**', '**/__pycache__/**', '**/*.pyc',
-        '**/.DS_Store', '.github/**', 'docs/**', 'tests/**', 'outputs/**', 'artifacts/**',
+        '**/.DS_Store', '.github/**', 'docs/**', 'examples/**', 'tests/**', 'outputs/**', 'artifacts/**',
         # Outputs and inputs saved next to the checkout would otherwise change the image and rebuild it.
         '**/*.mp4', '**/*.wav', '**/*.png', '**/*.jpg', '**/*.jpeg', 'traces/**'])
     if os.environ.get('H3_SUBBLOCK_EXPORT'):

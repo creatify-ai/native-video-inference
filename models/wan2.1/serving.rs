@@ -7,6 +7,9 @@ use native_core_infra::{backend_service::{Context,Session as ResidentSession},ch
 use serde::Deserialize;
 use serde_json::{json,Value};
 use std::{collections::BTreeMap,path::Path,rc::Rc,sync::Arc,time::Instant};
+/// Beyond its measured need, room the decoder keeps for allocations outside the caching pool
+/// (cuDNN's own) when the next model copies beside it.
+const DECODER_MARGIN:usize=1<<30;
 
 #[derive(Deserialize)]#[serde(deny_unknown_fields)]
 struct Profile{schema:String,checkpoint:Source,tokenizer:Pin,geometry:[usize;3]}
@@ -30,6 +33,9 @@ pub struct Session{
     /// The last request's T5/CLIP/VAE conditioning and its key: a request with the same prompts,
     /// image, geometry and profile reuses it (the same deterministic results) instead of recomputing.
     conditioning:Option<(String,pipeline::Conditioning)>,
+    /// Device bytes the video decoder used at each geometry decoded in this process: its pool
+    /// blocks, its output and its cuDNN workspace.
+    decoder_need:BTreeMap<[usize;3],usize>,
 }
 impl Session{
     pub fn open(options:Value)->Result<Self>{
@@ -42,7 +48,7 @@ impl Session{
     pub(crate) fn open_rank(rank:i32)->Result<Self>{
         Ok(Self{t5:None,clip:None,vae:None,dit:None,gpu:BTreeMap::new(),host:BTreeMap::new(),
             source:None,profile_sha:None,generation:0,observer:None,peer:None,device:Box::new(Device::open_index(rank)?),
-            conditioning:None})
+            conditioning:None,decoder_need:BTreeMap::new()})
     }
     pub(crate) fn uuid(&self)->Result<String>{Ok(native_core_infra::device_context::device_uuid(self.device.index)?)}
     fn components(&self)->&'static [&'static str]{if self.device.index==1{&["dit"]}else{&COMPONENTS}}
@@ -131,18 +137,33 @@ impl Session{
             "preload_inventory":self.inventory(&profile,Some(&uploaded),&dispatch)?});
         let peer=secondary.map(|pending|pending.finish()).transpose()?;self.combine_ranks(value,peer)
     }
-    pub(crate) fn retire_predictors(&mut self)->Result<Value>{
+    /// `decoding`: the geometry this rank decodes next, None on a rank that does not decode.
+    pub(crate) fn retire_predictors(&mut self,decoding:Option<[usize;3]>)->Result<Value>{
         let secondary=self.peer.as_ref().map(|peer|peer.begin_retire()).transpose()?;
         self.device.sync()?;let before=self.device.free_bytes()?;
         {let _retirement=crate::cuda::RetirementScope::enter();
             self.dit.take();self.clip.take();self.t5.take();}
         let mut retired=0;
         for name in ["dit","clip","t5"]{if let Some(loaded)=self.gpu.remove(name){retired+=loaded.stats.device_bytes;drop(loaded);}}
+        // Cached blocks the decoder did not allocate (DiT/T5/CLIP and encoder activations, exact size
+        // classes it does not reuse) go too, so the next model may use them while the decoder runs.
+        // The decoder's own cached blocks stay: it allocates them again from this envelope. The
+        // framework keeps the memory free before this retirement for the decoder and lets the next
+        // model copy into the rest. Beyond those, the decoder allocates only by freeing cached
+        // blocks (its out-of-memory fallback), so enough of them stay for its need at this geometry,
+        // or all of them before this process has decoded it once.
+        let keep=match decoding.filter(|_|self.vae.is_some()){
+            Some(geometry)=>self.decoder_need.get(&geometry).map_or(usize::MAX,|need|(need+DECODER_MARGIN)
+                .saturating_sub(before).saturating_sub(self.device.decoder_cached_bytes())),
+            None=>0,
+        };
+        let(released,kept)=self.device.release_idle_except_decoder(keep);
         self.profile_sha=None;self.device.sync()?;
         let after=self.device.free_bytes()?;
         let mut value=json!({"retired":true,"ranks":1,"decoder_weights_preserved":self.device.index==1||(self.vae.is_some()&&self.gpu.contains_key("vae")),
             "host_weights_preserved":self.host.len()==self.components().len(),"retired_allocation_bytes":retired,
-            "retired_private_scratch_bytes":after.saturating_sub(before).saturating_sub(retired),
+            "retired_private_scratch_bytes":after.saturating_sub(before).saturating_sub(retired).saturating_sub(released),
+            "released_cached_bytes":released,"decoder_kept_cached_bytes":kept,
             "devices":[{"device_uuid":self.uuid()?,"free_before_bytes":before,"free_after_bytes":after}]});
         if let Some(secondary)=secondary{
             let peer=secondary.finish()?;
@@ -234,7 +255,9 @@ impl ResidentSession for Session{
         device.sync()?;let latent_sha=sha256_hex(&latent.download(device)?);
         // End the observer borrow before the actor mutates its component owners.
         drop(observe);
-        let handoff=context.before_gpu_phase_with_retirement("decode",&profile.geometry,||self.retire_predictors())?;
+        let handoff=context.before_gpu_phase_with_retirement("decode",&profile.geometry,||self.retire_predictors(Some(profile.geometry)))?;
+        // Retired only for a successor of another family: then nothing of this request's pool is reused.
+        let retired=self.dit.is_none();
         let vae_submit=native_core_infra::execution_start::monotonic_ns();let mut vae_start=None;
         let mut observe=|name:&str,address:u64|->Result<()>{
             context.checkpoint()?;
@@ -244,11 +267,20 @@ impl ResidentSession for Session{
                 checks.push(json!({"name":name,"sha256":actual,"expected_sha256":entry.sha256,"equal":true}));
             }Ok(())
         };
+        let decoder_tag=crate::cuda::PoolTag::enter(crate::cuda::DECODER);
         let(video,frames)=pipeline::decode_with_start(self.vae.as_ref().unwrap(),&prepared,&latent,&mut observe,|stream|{
             vae_start=Some(unsafe{native_core_infra::execution_start::StreamTimestamp::record(stream)}?);Ok(())
         })?;
-        drop(observe);let vae_end=unsafe{native_core_infra::execution_start::StreamTimestamp::record(device.stream)}?;
+        drop(decoder_tag);drop(observe);let vae_end=unsafe{native_core_infra::execution_start::StreamTimestamp::record(device.stream)}?;
         device.sync()?;let vae_start=vae_start.ok_or("VAE start marker missing")?.read()?;let vae_end=vae_end.read()?;
+        // Every decoder buffer but its output is back in the pool, tagged DECODER.
+        let need=device.decoder_cached_bytes()+video.bytes()+self.vae.as_ref().unwrap().workspace_bytes();
+        let known=self.decoder_need.entry(profile.geometry).or_insert(0);*known=(*known).max(need);
+        // As in LTX (models/ltx25/request.rs), the tail starts when the decoder's compute is complete:
+        // downloading, hashing and encoding its output remain, beside the next model's copy. Retired
+        // for a successor of another family, the decoder's cached blocks and workspace go too.
+        if retired{self.vae.as_ref().unwrap().release_workspace()?;device.release_idle();}
+        context.phase("decode_tail");
         let primary_first=capture.report()?.ok_or("Wan native DiT marker disabled")?;
         let mut first_dit_ranks=vec![primary_first];
         let steps=native_core_infra::switch_benchmark::steps(prepared.request.sample_steps,false)?;
@@ -269,7 +301,7 @@ impl ResidentSession for Session{
         pipeline::write_mp4_after_download(&generated,&prepared,device,&output.join("output.mp4"),||{
             context.checkpoint()?;
             gpu_complete=Some(native_core_infra::execution_start::monotonic_ns());
-            context.phase("decode_tail");Ok(())
+            Ok(())
         })?;
         Ok(json!({"first_dit_start":first_dit,"latent_sha256":latent_sha,"video_raw_sha256":raw_sha,
             "first_dit_ranks":first_dit_ranks,

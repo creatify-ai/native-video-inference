@@ -261,6 +261,11 @@ impl Session {
         let checkpoints=Self::framework_groups(&groups.iter().map(|(c,_)|c.clone()).collect::<Vec<_>>());
         runtime.borrow_mut().request(text.root.clone(),checkpoints)?;
         for component in ["text","connectors","dit","vae","upscale"] {drop(self.use_component(component)?);}
+        // The declared stages install in this order (declared.rs STAGES; the connectors belong
+        // to the text encoder's file): report the components this copy uploaded, as installed.
+        for (index,name) in [(1usize,"text_encoder"),(0,"dit"),(2,"video_vae"),(3,"spatial_upsampler")] {
+            if !groups[index].1.is_empty(){dispatch.push(name);}
+        }
         }else{
         if let Some(mut pending)=self.pending.borrow_mut().take(){
             let checkpoints=Self::framework_groups(&groups.iter().map(|(c,_)|c.clone()).collect::<Vec<_>>());

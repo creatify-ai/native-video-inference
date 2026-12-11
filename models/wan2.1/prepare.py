@@ -22,6 +22,7 @@ torch 2.13.0, safetensors 0.5.3 and glibc 2.39 (Ubuntu 24.04) the manifest match
 import argparse
 import json
 from pathlib import Path
+import struct
 import sys
 import time
 
@@ -105,12 +106,84 @@ def prepare(checkpoint, out, workers=16):
     return report
 
 
+def f16_bits(raw, name=''):
+    """fp32 little-endian bytes -> fp16 bytes, round to nearest even: core_infra's convert kernel
+    (`__float2half_rn`), which converts the stored FP32 CLIP when the standalone server loads it."""
+    import numpy as np
+    values = np.frombuffer(raw, dtype='<f4')
+    if np.isnan(values).any():
+        raise ValueError(f'{name}: NaN in a weight to convert')
+    with np.errstate(over='ignore'):  # out-of-range values become infinities, as on the GPU
+        return values.astype('<f2').tobytes()
+
+
+def resident_export(prepared, out, workers=16):
+    """The prepared checkpoint as the resident backend keeps it (models/wan2.1/serving.rs).
+
+    The resident session keeps every component in its runtime dtype in pinned host memory and
+    restores it without conversion. The published CLIP is FP32 and runs in FP16, so its visual
+    tower is written once in FP16 under `out/clip-f16/`; every other tensor keeps its prepared
+    file. Returns the manifest's SHA-256; serve it with the roots checkpoint, prepared and resident.
+    """
+    prepared, out = Path(prepared), Path(out)
+    source = json.loads((prepared / 'manifest.json').read_bytes())
+    clip = {name: entry for name, entry in source['tensors'].items() if name.startswith('clip.visual.')}
+    if not clip or any(entry['dtype'] != 'F32' for entry in clip.values()):
+        raise ValueError('expected the prepared FP32 CLIP visual tower')
+    shards, current, size = [], [], 0
+    for name in sorted(clip):
+        if current and size + clip[name]['bytes'] // 2 > SHARD_BYTES:
+            shards.append(current)
+            current, size = [], 0
+        current.append(name)
+        size += clip[name]['bytes'] // 2
+    shards.append(current)
+    directory = out / 'clip-f16'
+    directory.mkdir(parents=True, exist_ok=True)
+    roots = {'prepared': prepared}
+    files = []
+    for index, names in enumerate(shards):
+        shard = f'clip-visual-{index + 1:05d}-of-{len(shards):05d}.safetensors'
+        header, position = {}, 0
+        for name in names:
+            header[name] = {'dtype': 'F16', 'shape': clip[name]['shape'],
+                            'data_offsets': [position, position + clip[name]['bytes'] // 2]}
+            position += clip[name]['bytes'] // 2
+        blob = json.dumps(header, separators=(',', ':')).encode()
+        blob += b' ' * (-len(blob) % 8)
+        temporary = directory / (shard + '.tmp')
+        with temporary.open('wb') as stream:
+            stream.write(struct.pack('<Q', len(blob)))
+            stream.write(blob)
+            for name in names:
+                entry = clip[name]
+                stored = source['files'][entry['file']]
+                with (Path(roots[stored['root']]) / stored['path']).open('rb') as reader:
+                    reader.seek(entry['offset'])
+                    stream.write(f16_bits(reader.read(entry['bytes']), name))
+        temporary.replace(directory / shard)
+        files.append(('resident', f'clip-f16/{shard}', ''))
+    converted = build({'resident': str(out)}, files, workers=workers)
+    manifest = dict(source, files={**source['files'], **converted['files']},
+                    tensors=dict(sorted({**source['tensors'], **converted['tensors']}.items())))
+    if [k for k, v in manifest['tensors'].items() if k.startswith('clip.visual.') and v['dtype'] != 'F16']:
+        raise RuntimeError('resident export left an FP32 CLIP visual tensor')
+    return write(manifest, out / 'manifest.json')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    parser.add_argument('--checkpoint', required=True, help=f'published {REPOSITORY} directory at {REVISION[:7]}')
+    parser.add_argument('--checkpoint', help=f'published {REPOSITORY} directory at {REVISION[:7]}')
     parser.add_argument('--out', required=True, help='prepared directory to write')
     parser.add_argument('--workers', type=int, default=16, help='hashing threads')
+    parser.add_argument('--resident-from', metavar='PREPARED',
+                        help='instead: export PREPARED for the resident backend (real-time switching) into --out')
     args = parser.parse_args(argv)
+    if args.resident_from:
+        print(json.dumps({'manifest_sha256': resident_export(args.resident_from, args.out, args.workers)}))
+        return
+    if not args.checkpoint:
+        parser.error('--checkpoint is required')
     report = prepare(args.checkpoint, args.out, args.workers)
     print(json.dumps(report, indent=1))
     if not report['matches_reference']:
