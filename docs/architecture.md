@@ -490,6 +490,176 @@ cancellation gates to every worker that performs that preparation, including
 secondary-device workers. Scope inherited policy to the relevant load or
 command so it cannot leak into later foreground work.
 
+## Real-time model switching
+
+One owner process per GPU set can serve several models and change model from one request to the
+next ([README](../README.md#real-time-model-switching)). The cold-start declarations above load a
+model from its files. Switching adds a second, smaller set of declarations for a model whose
+weights are already in pinned host memory: which components to copy back to the GPU and in what
+order, during which part of the previous request, how much memory that request keeps, and what each
+model releases.
+
+The scheduler is `ResidentModelService` ([`runtime/resident_service.py`](../core_infra/runtime/resident_service.py)).
+It uses `WeightPrefetchBroker` ([`runtime/weight_prefetch.py`](../core_infra/runtime/weight_prefetch.py)),
+which allows one speculative copy, for the next queued request only, and the standard native
+transport `NativeWeightBackend` ([`runtime/native_weights.py`](../core_infra/runtime/native_weights.py)).
+None of them names a model. Each model's declarations are in its registration:
+[`switching/h3.py`](../switching/h3.py), [`switching/wan21.py`](../switching/wan21.py) and
+[`switching/ltx25.py`](../switching/ltx25.py).
+
+### What a registration declares
+
+```mermaid
+flowchart TD
+    Reg[Registration, for example switching/wan21.py Wan21] --> Key["model(): ModelKey"]
+    Reg --> Warm["startup(): selections warmed into pinned memory"]
+    Reg --> Win["windows: phase name → DecodeWindowPolicy"]
+    Reg --> Bind["weights(owner, router): NativeWeightBackend.standard(...)"]
+    Bind --> Proto[NativeModelProtocol]
+    Bind --> Req[WeightRequirements]
+    Bind --> Plan["preload_plan: ticket → NativePreloadPlan"]
+    Bind --> Flags[Release flags and auxiliary hooks]
+    Plan --> Comp["NativePreloadComponent: one per component, per GPU"]
+    Win -. its phase names must equal .-> Proto
+```
+
+| Declaration | What it answers |
+| --- | --- |
+| `ModelKey(family, revision, recipe_sha256)` | Which weights a request needs. The service switches when the next request's key differs from the current one. H3's FL2VA and Ref2VA are one family with two recipes. For Wan and LTX the recipe digest covers the backend library, its profiles and the GPU count, so a changed build is a different model. |
+| `startup()` | The selections (`Admitted` profiles) whose weights the service reads into pinned host memory when it starts. A switch copies only from that memory. |
+| `NativePreloadComponent` | One component's weights on one GPU: its name, copy priority, exact inventory, cold reader policy and role. |
+| `NativePreloadPlan` | Every component of one selection, on every GPU. The order in which a switch copies them. |
+| `NativeModelProtocol` | The native backend's contract: GPU count, component names, the window phases the model may open, the receipt field that proves its host copy is ready, and whether it can copy a subset of its components. |
+| `WeightRequirements` | Byte bounds: device bytes of the weights, pinned host bytes, extra device bytes for a copy before and after the first warm, and an auxiliary component's host and device bytes. The framework turns them into a `CopyPlan` for each request. |
+| `DecodeWindowPolicy` | When a running request lets the next model copy, and how much memory it keeps for its own decoder. |
+| Release flags | What the framework frees, and when, so the next model has room. |
+
+### `NativePreloadComponent` and `NativePreloadPlan`
+
+A `NativePreloadComponent` describes one component on one GPU:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | The component, as the native backend names it in its receipts (`dit`, `t5`, `text_encoder`, ...). |
+| `priority` | Copy order. Lower copies first; equal priorities have no order between them. |
+| `tensor_count`, `payload_bytes` | The exact inventory on this GPU. The host receipt must report the same counts, verified in pinned memory; a copy receipt must report uploaded plus reused tensors equal to them. |
+| `manifest_sha256` | The checkpoint manifest or recipe the tensors come from. |
+| `reader_policy` | `(workers, chunk bytes, pinned slots, budget bytes)` of the cold loader that filled host memory. Receipts must report the same policy. |
+| `roles` | Any of `encoder`, `dit`, `decoder`, `stage_bridge` (LTX's spatial upsampler) and `host_asset`. |
+| `scope` | `before_first_dit` (the default, and every current component): a copy must upload all of it. `after_first_dit` and `host_only` components are not checked for upload by a copy. |
+
+Two more fields, `transient_tensor_count` and `transient_payload_bytes`, default to 0; no current
+model uses them.
+
+`NativePreloadPlan(components, peers)` holds the first GPU's components and, in `peers`, one tuple
+for each further GPU with only what that GPU loads; on two GPUs Wan's second GPU holds only the
+DiT. A peer's inventory is declared, never computed by dividing the first GPU's bytes by the GPU
+count. The plan is rejected when it is built if:
+
+- two components share a name, or a peer names a component the first GPU does not have;
+- no `before_first_dit` component has the `dit` role;
+- an encoder needed before the first DiT step does not come before the DiT;
+- a decoder-only component does not come after the DiT.
+
+The framework uses the plan in three places:
+
+1. **Host warm.** The `warm` receipt must show every component's inventory verified in pinned
+   memory with the declared reader policy.
+2. **Choosing what to copy.** When the whole copy does not fit the window and the protocol allows
+   component copies, `plan_for_capacity` takes components in priority order, skips those already
+   on the GPU, and keeps each one that still fits. The rest load when the request reaches the head
+   of the queue. H3 declares Qwen as an auxiliary instead, and its copy carries either Qwen alone
+   or the DiT alone.
+3. **Checking the copy.** The native backend copies in its own order and reports it as
+   `dispatch_order`. A copy whose order contradicts the priorities fails with `native preload
+   dispatch violates the declared priority`.
+
+Priorities therefore describe the native backend's copy order; they do not drive it. The plans are
+written by hand in the registrations and must match the native backend (for LTX, the prefetch in
+[`models/ltx25/request.rs`](../models/ltx25/request.rs)) and the cold-start inventory. A mismatch
+fails on the first switch to that model, not when the service starts.
+
+| Model | Copy order (priority) |
+| --- | --- |
+| H3 | `conditioner` (Qwen) 0, `dit` 1. On two GPUs the second holds only its half of the DiT. |
+| Wan 2.1 | `t5`, `clip`, `vae` 0, `dit` 1. On two GPUs the second holds only the DiT. |
+| LTX 2.5 | `text_encoder` 0, `dit` 1, `video_vae` 2, `spatial_upsampler` 3. On two GPUs, an I2V profile copies `video_vae` before `dit`, because the VAE encodes the image first. |
+
+### `DecodeWindowPolicy`
+
+The running model declares one policy per window phase:
+
+| Field | Meaning |
+| --- | --- |
+| `reserve_bytes` | Device memory kept for the running request's decoder. |
+| `geometries` | The request shapes (height, width, frames) this reserve was measured for. Other shapes open no window. `None` allows every shape. |
+| `unavailable_families` | Next model families this window does not serve. Wan and LTX list themselves. H3 does not: after FL2VA, a Ref2VA request is the same family with other weights. A request for the same `ModelKey` never needs a copy. |
+| `reclaimed_weights_only` | The copy may use only the memory this request's released weights freed. The free memory measured before that release stays for the decoder. |
+| `source_gpu_complete` | The window opens after the running request's GPU work has finished, for example while it encodes the MP4 on the CPU. |
+| `idle_retirement` | The framework retires the running model's idle weights at the window's barrier. Requires `reclaimed_weights_only`. No current model uses it. |
+
+A model opens a window in one of two ways:
+
+- `router.decode_phase_gate(directory, phase, geometry=..., native_retirement=True)` before its
+  decoder allocates. The native process stops at this gate after the last DiT use. If the next
+  request is for another model this window serves, the native process releases its own weights
+  and reports the free memory it had before the release. The framework submits the copy, and the
+  decoder resumes beside it without waiting for the copy to finish.
+- `router.window(phase, geometry=...)` from the registration's request loop, when the native status
+  reaches that phase.
+
+| Window | Model | Opens | Policy |
+| --- | --- | --- | --- |
+| `h3_vae` | H3 | when the DiT finishes, once the session's decoders are resident | keep 18 GiB; three calibrated shapes |
+| `wan21_vae` | Wan 2.1 | gate before the VAE allocates | released weights only |
+| `wan21_media` | Wan 2.1 | status `decode_tail` | GPU work complete |
+| `ltx_vae` | LTX 2.5 | gate before the VAE allocates | released weights only |
+| `ltx_tail` | LTX 2.5 | status `decode_tail` | keep 4 GiB |
+
+When Wan releases its weights at `wan21_vae`, its memory pool keeps enough cached blocks for the
+decoder. That amount is measured at run time for each shape
+([`models/wan2.1/serving.rs`](../models/wan2.1/serving.rs)), not declared.
+
+### What each model releases
+
+| Declaration | Effect | Models |
+| --- | --- | --- |
+| `reclaim_during_decode=True` | When a window opens for another model, the framework evicts this model's primary weights. Auxiliaries stay. | H3, Wan 2.1 |
+| `native_retirement=True` on a decode gate | The native process releases its own weights at the gate. | Wan 2.1, LTX 2.5 |
+| `requires_idle_workspace_release=True` | When this model's request reaches the head of the queue, the owner first frees workspaces the previous request left cached. | all three |
+| `requires_idle_auxiliary_release=True` | At its head, this model releases the other models' auxiliaries. When it is the next model, the running model's auxiliary is already released inside the window, once that model's primary weights are gone. | Wan 2.1, LTX 2.5 |
+| `on_evict`, `on_activate`, `auxiliary_*` | An auxiliary component with its own host copy and inventory, offloaded and restored separately from the primary weights. A copy can carry the auxiliary alone or leave it for the head. | H3 (Qwen) |
+
+### One switch
+
+1. Request A runs; request B, for another model, is next in the queue.
+2. A reaches a declared window. The framework checks that A's policy serves B's model at A's shape.
+3. A releases what its flags declare.
+4. The copy capacity is the free memory, plus what A can still release, minus the reserve; with
+   `reclaimed_weights_only`, it is only what A's release freed. If B's `CopyPlan` fits, B's whole
+   plan copies; otherwise the components chosen by priority.
+5. B's native backend copies from pinned host memory while A decodes.
+6. When B reaches the head of the queue, the framework releases the other models' primary weights,
+   frees idle workspaces and auxiliaries as declared, and activates B. Components not yet copied
+   load now, and B runs.
+
+When the service starts, it reads every model's declared selections into pinned host memory with
+that model's cold loader and reader policy. A model's first request in the process then creates its
+execution objects and loads its kernels (2–25 s to the first DiT step on a B200); later switches to
+it reuse them and move only weights.
+
+### Cold-start and switching declarations side by side
+
+| | Cold start | Switching |
+| --- | --- | --- |
+| Moves | Files to the GPU | Pinned host memory to the GPU |
+| Declares | A dependency graph: `Component`, `Preparation`, real `after` edges | A flat copy order (`NativePreloadPlan`), a window policy, release flags |
+| Includes | Reads, CPU work, GPU initialization, uploads | Uploads only; `gpu_prepare_required` adds the preparation that depends on the copied weights (H3) |
+| Runs | When a process loads a model from its files | When a running switching service changes model |
+
+Both name the same components. They are declared separately; keep names, inventories and reader
+policies consistent between them.
+
 ## Core implementation map
 
 | Path under `core_infra/` | Responsibility |
@@ -500,6 +670,7 @@ command so it cannot leak into later foreground work.
 | `src/device_context.rs`, `src/pinned_weights.rs` | Context identity, pinned leases and copy ownership |
 | `runtime/components.py`, `runtime/service.py` | Process declarations, readiness, RPC and lifecycle |
 | `runtime/checkpoint_prefetch.py`, `runtime/plans.py` | Optional OS cache helpers and verified backend-plan publication |
+| `runtime/resident_service.py`, `runtime/weight_prefetch.py`, `runtime/native_weights.py` | [Real-time model switching](#real-time-model-switching): request queue, decode windows, copy plans and receipt checks |
 | `src/execution_start.rs`, `src/startup_trace.rs` | Native execution markers and opt-in traces |
 | `kernels/` | Generic native operators and backend plans |
 

@@ -358,7 +358,32 @@ retained-RAM cache construction off first-DiT readiness, join it before first-re
 and validate real eviction/reload with exact outputs. LTX's `profile_export.py` is an example:
 it upgrades admission metadata without rewriting source weights or inference-profile bytes.
 
-## 7. Before review
+## 7. Join real-time model switching
+
+This step is optional. Once its standalone port is accepted, a model can join the
+[switching service](architecture.md#real-time-model-switching), which keeps several models' weights
+in pinned host memory and copies the next request's model to the GPU while the current request
+decodes. Wan 2.1 is the worked example.
+
+1. **Host the native backend.** Build the model's serving code as a library that H3's owner
+   process loads; `switching/compose.py` writes the manifest that lists it. The backend answers
+   `warm`, `prefetch`, `evict`, `start` and `status` (see `models/ltx25/backend.rs`). Its `warm`
+   and `prefetch` receipts report one `preload_inventory` row per component and the
+   `dispatch_order` it copied in.
+2. **Write the registration.** Add `switching/<model>.py`, following `switching/wan21.py`:
+   `workflows`, `model()`, `startup()`, `windows`, `weights(owner, router)` and the request
+   methods. Register it in `switching/service.py`.
+3. **Declare the copy.** Write a `NativePreloadPlan` whose priorities match the backend's actual
+   copy order and whose inventories and reader policy match the cold-start loader. Declare
+   `WeightRequirements` from measured bytes.
+4. **Declare the windows and releases.** Choose where the model lets the next one copy
+   (`decode_phase_gate` before its decoder, or `window` at a later phase). Measure the decoder's
+   reserve at every supported shape. Set the release flags for what the model no longer needs.
+5. **Accept it.** Run every switching direction with the existing models, on one and two GPUs.
+   Outputs must repeat bit for bit, consecutive requests to one model must not copy weights, and
+   every standalone example must still give byte-identical output.
+
+## 8. Before review
 
 Run the [CPU checks](build.md#cpu-checks) and the check-only Cargo build from
 [CONTRIBUTING.md](../CONTRIBUTING.md). Then attach the GPU evidence: the gold ids, the rung

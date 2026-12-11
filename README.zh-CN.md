@@ -137,7 +137,7 @@ modal run examples/modal/switch.py --quick
 | Wan 2.1 → FL2VA | +2 ms | +12 ms |
 | FL2VA → Ref2VA | +185 ms | −18 ms |
 
-在一张 B200 上我们跑了四个模型之间全部 12 个方向（四种顺序），各方向的中位数在 −59 到 +186 ms 之间。原始输出每次重复都逐位相同。LTX 和 FL2VA 的视频与它们各自示例的输出逐字节相同。Wan 的不同：同一个容器里所有模型都用 LTX 的 CUDA 库（CUDA 13.2、cuBLAS 13.4、cuDNN 9.24），而 Wan 与参考实现逐位一致只在它自己固定的版本下成立。容器里每个模型的第一个请求要 2–25 s 才到第一个 DiT step，因为它第一次用到自己的 kernel。设计见 [`switching/`](switching/__init__.py)，选项见 [`examples/modal/switch.py`](examples/modal/switch.py)。
+在一张 B200 上我们跑了四个模型之间全部 12 个方向（四种顺序），各方向的中位数在 −59 到 +186 ms 之间。原始输出每次重复都逐位相同。LTX 和 FL2VA 的视频与它们各自示例的输出逐字节相同。Wan 的不同：同一个容器里所有模型都用 LTX 的 CUDA 库（CUDA 13.2、cuBLAS 13.4、cuDNN 9.24），而 Wan 与参考实现逐位一致只在它自己固定的版本下成立。容器里每个模型的第一个请求要 2–25 s 才到第一个 DiT step，因为它第一次用到自己的 kernel。设计见 [`switching/`](switching/__init__.py)，选项见 [`examples/modal/switch.py`](examples/modal/switch.py)。每个模型要声明什么（组件按什么顺序拷贝、下一个模型什么时候可以开始拷、自己释放什么）见[架构文档](docs/architecture.md#real-time-model-switching)。
 
 ## 与 SGLang 和 vLLM-Omni 对比
 

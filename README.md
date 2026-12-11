@@ -214,8 +214,10 @@ On one B200 we ran all twelve directions between the four (four orders); their m
 examples byte for byte. Wan's do not: in one container every model uses LTX's CUDA libraries (CUDA
 13.2, cuBLAS 13.4, cuDNN 9.24), and Wan's parity with its reference holds for its own pins. A
 model's first request in a container takes 2–25 s to its first DiT step, as it first uses its
-kernels. [`switching/`](switching/__init__.py) describes the design and
-[`examples/modal/switch.py`](examples/modal/switch.py) its options.
+kernels. [`switching/`](switching/__init__.py) describes the design,
+[`examples/modal/switch.py`](examples/modal/switch.py) its options, and
+[the architecture guide](docs/architecture.md#real-time-model-switching) what each model declares:
+the order its components are copied in, when the next model may copy, and what it releases.
 
 ## Compared with SGLang and vLLM-Omni
 
