@@ -6,7 +6,7 @@
 
 一个面向开放视频生成模型的 Rust 和 CUDA 推理框架，推理时不使用 PyTorch。Python 只负责处理请求和进程生命周期，所有模型运算都在 GPU 上的原生代码里执行。Wan 2.1 和 LTX 2.5 在目标 GPU 上与各自的官方 PyTorch pipeline 逐字节一致；MiniMax H3 的数值跟随 SGLang 在固定 commit 上的 H3 实现。框架围绕 cold start 设计：一个全新容器读取 47–96 GB 权重，P50 约 6–9 s 就到达第一个 DiT step；warm 请求的速度与 SGLang 和 vLLM-Omni 处在同一水平。
 
-- **[2026/12] 每个请求都可以换模型。** 一个容器同时服务 MiniMax H3、Wan 2.1 和 LTX 2.5，按请求选模型。当前请求 decode 的同时，下一个请求的模型（43–108 GB）被拷到 GPU 上，所以换一次模型到第一个 DiT step 最多只多大约 0.2 s。[实时切换模型](#实时切换模型)
+- **[2026/12] 每个请求都可以换模型。** 一个容器同时服务 MiniMax H3、Wan 2.1 和 LTX 2.5，按请求选模型。当前请求 decode 的同时，下一个请求的模型（43–108 GB）被拷到 GPU 上，所以换一次模型到第一个 DiT step 只多不到 200 ms。[实时切换模型](#实时切换模型)
 - **[2026/11] cold start 快约 10 倍。** 全新的 B200 容器大约 7 s 到第一个 DiT step，SGLang Diffusion 和 vLLM-Omni 要 65–75 s。在我们的生产流量上，GPU 空闲时间因此减少 84%。[博文](https://creatify-ai.github.io/native-video-inference/blog-cold-start.html) · [Cold start](#cold-start)
 
 | 模型 | 任务 | 目录 | Modal 示例 |
