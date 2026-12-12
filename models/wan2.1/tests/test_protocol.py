@@ -75,6 +75,19 @@ def test_service_passes_offline_declaration_to_native_owner(example, monkeypatch
     assert owner.entered_monotonic_ns > 0
 
 
+def test_owner_points_the_driver_at_the_restored_jit_cache(example, monkeypatch):
+    from core_infra.runtime.service import NativeService
+    monkeypatch.setattr(NativeService, 'start', lambda self: self)
+    restored = {'state': 'restored', 'environment': {'CUDA_CACHE_PATH': '/tmp/cuda-jit-cache-x',
+                                                     'CUDA_CACHE_MAXSIZE': str(4 << 30)}}
+    monkeypatch.setattr(example, 'restore_jit_cache', lambda: restored)
+    owner = example.Wan21I2V()
+    owner.start()
+    assert owner.jit is restored and owner.service.work == Path('/tmp/wan21')
+    assert owner.service.environment['CUDA_CACHE_PATH'] == '/tmp/cuda-jit-cache-x'
+    assert owner.service.environment['CUDA_CACHE_MAXSIZE'] == str(4 << 30)
+
+
 def test_example_and_preparation_share_the_checkpoint_pins(example):
     prepare = load('wan21_prepare_pins', WAN / 'prepare.py')
     assert (example.REPOSITORY, example.REVISION) == (prepare.REPOSITORY, prepare.REVISION)

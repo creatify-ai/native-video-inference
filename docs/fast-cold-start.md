@@ -138,6 +138,21 @@ show what limits a cold start once the startup schedule is right:
   a missing shape costs about 2 s of plan building on every cold start. The LTX example records one
   bundle per profile during its first generation, which cuts its text encoder's plan setup from
   2.2 s to under 1 s.
+- **The driver's JIT cache.** Some library kernels reach the driver as PTX (cuDNN's runtime-compiled
+  convolution engines, for example), and the driver compiles them in every process whose compute
+  cache lacks them. A fresh container's cache is empty. On Modal's B200 driver 620.70.06 that was
+  about 200 MB of kernels, compiled before the first DiT step of every cold start: Wan's VAE encode
+  took 10 s and its CLIP forward 7 s, and its cold-start P50 rose from about 8 s to 23 s. Recorded
+  cuDNN plans don't help here: they skip the plan search, not the compilation.
+
+  The examples therefore keep the cache on their Volume, one archive per driver and GPU model
+  (`core_infra/runtime/jit_cache.py`). Each container unpacks its host's archive into a local
+  directory and sets `CUDA_CACHE_PATH` to it before any model process starts. An ordinary run saves
+  the archive again whenever the driver compiled kernels it lacks. A host whose driver has no
+  archive yet compiles as before. A `--cold-start` container on such a host saves an archive after
+  its clock has stopped, so the next round's containers on that driver restore it, and the report
+  says how many containers restored an archive and how many saved one. Modal ran B200 hosts on two
+  drivers at once in December 2026 (620.70.06 and 620.70.10), so expect one archive per driver.
 - **Overlap the computation with the load.** Order weight stages so that the encoder that runs
   longest starts first. Wan loads the VAE (0.5 GB) first and encodes the conditioning video while
   CLIP, T5 and the DiT stream in; model setup runs on the owner thread, so a stage's tensors can be

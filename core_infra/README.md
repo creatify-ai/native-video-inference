@@ -20,8 +20,9 @@ workflow selection; models depend on core, never the reverse. The
 
 `runtime/` is the Python side: subprocess ownership (`ProcessGroup`), bounded native RPC,
 `NativeService` and `resident_service` for serving, `declared_startup.DeclaredStartup` for the
-complete startup plan, checkpoint preparation and SHA-verified file publication. Closing a
-process group cancels its RPCs, terminates and reaps its processes, and joins preparation work.
+complete startup plan, checkpoint preparation, SHA-verified file publication and the driver's
+JIT cache kept per driver (`jit_cache`). Closing a process group cancels its RPCs, terminates and
+reaps its processes, and joins preparation work.
 The Python runtime needs no ML framework; offline checkpoint preparation uses NumPy only.
 
 ## Build and test

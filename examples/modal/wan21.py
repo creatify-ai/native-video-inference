@@ -12,7 +12,9 @@ wheels, Rust, and wan21-server compiled from this checkout), downloads the pinne
 82 GB) into a Modal Volume, writes the prepared directory beside it (models/wan2.1/prepare.py: every
 weight serving reads in 64 MiB shards, with a BF16 DiT, about 48 GB) and reads it through once, and
 records the request's cuDNN plans on a B200 (again once for each new image size, area or frame
-count). Later runs go straight to one B200.
+count). Later runs go straight to one B200. A run on a host whose driver has no recorded CUDA JIT
+cache on the Volume yet also saves the kernels the driver compiled, so that later containers on that
+driver skip compiling them (core_infra/runtime/jit_cache.py).
 
     modal run examples/modal/wan21.py --cold-start 30
 
@@ -47,6 +49,7 @@ MOUNT = '/wan21'
 CHECKPOINT = f"{MOUNT}/huggingface/hub/models--{REPOSITORY.replace('/', '--')}/snapshots/{REVISION}"
 PREPARED = f'{MOUNT}/prepared/wan21-i2v-720p-{REVISION[:7]}-s64'  # 64 MiB shards (models/wan2.1/prepare.py)
 PLANS = f'{PREPARED}/backend-plans'  # recorded cuDNN plans (record_plans)
+JIT_CACHE = f'{MOUNT}/cuda-jit-cache'  # the driver's compiled kernels, one archive per driver and GPU
 ROOT = '/opt/wan21'  # the parts of this repository the containers use
 SOURCE = '/opt/wan21-src'  # the build's copy of this repository
 SERVER = f'{ROOT}/bin/wan21-server'
@@ -250,6 +253,16 @@ def backend_plans():
     return {'path': str(manifest), 'sha256': hashlib.sha256(manifest.read_bytes()).hexdigest()}
 
 
+def restore_jit_cache():
+    """This host's recorded CUDA JIT cache, unpacked before the server starts; its 'environment' points
+    the server's driver at it (core_infra/runtime/jit_cache.py)."""
+    import sys
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from core_infra.runtime import jit_cache
+    return jit_cache.restore(JIT_CACHE)
+
+
 def native_service(work_dir='/tmp/wan21', environment_overrides=None, *, server_sha256=None, plans=None, gpus=1):
     """The resident wan21-server on `gpus` GPUs under core_infra's NativeService (light guards, then
     a full audit).
@@ -339,7 +352,7 @@ def has_plans(key: str) -> bool:
 
 
 @app.cls(image=gpu_image, gpu=GPU, cpu=16, memory=196608, timeout=3600, scaledown_window=30,
-         volumes={MOUNT: volume.read_only()})
+         volumes={MOUNT: volume})
 class Wan21I2V:
     gpus: int = modal.parameter(default=1)
 
@@ -347,7 +360,9 @@ class Wan21I2V:
     def start(self):
         # CPU work only: the first request's weight streaming overlaps CUDA initialization.
         self.entered_monotonic_ns = time.monotonic_ns()
-        self.service = native_service(plans=backend_plans(), gpus=self.gpus).start()
+        self.jit = restore_jit_cache()
+        self.service = native_service(environment_overrides=self.jit['environment'], plans=backend_plans(),
+                                      gpus=self.gpus).start()
 
     @modal.method()
     def generate(self, request: dict, image: bytes) -> dict:
@@ -363,12 +378,20 @@ class Wan21I2V:
             details['first_dit'] = str(error)
         details['audit'] = self.service.audit_status()
         details['mp4'] = (work / 'out.mp4').read_bytes()
+        from core_infra.runtime import jit_cache
+        details['jit_cache'] = jit_cache.report(self.jit)
+        if jit_cache.save(self.jit):  # the driver compiled kernels its archive lacks: keep them
+            volume.commit()
+            details['jit_cache']['saved'] = self.jit['sha256']
         return details
 
     @modal.exit()
     def stop(self):
         if getattr(self, 'service', None) is not None:
             self.service.close()
+            from core_infra.runtime import jit_cache
+            if jit_cache.save(self.jit):  # anything the driver wrote only as the server exited
+                volume.commit()
 
 
 def on_gpus(function, gpus, **options):
@@ -428,6 +451,8 @@ def main(image: str = '', prompt: str = '', out: str = 'wan21.mp4', seed: int = 
     print(f"video       {out} ({details['width']}x{details['height']}, {details['frames']} frames"
           f"{', 2 GPUs' if details.get('world_size') == 2 else ''})")
     print(f"sha256      {details['video_sha256']} (decoded video)")
+    jit = details['jit_cache']
+    print(f"JIT cache   {jit['state']} for {jit['key']}" + (', saved what the driver compiled' if 'saved' in jit else ''))
 
 
 def request_spec(prompt='', seed=42, steps=40, frames=81, max_area=1280 * 720, shift=5.0, guide_scale=5.0,
@@ -437,10 +462,11 @@ def request_spec(prompt='', seed=42, steps=40, frames=81, max_area=1280 * 720, s
             'guide_scale': guide_scale}
 
 
-@app.function(image=gpu_image, gpu=GPU, cpu=16, memory=196608, timeout=1800, volumes={MOUNT: volume.read_only()},
+@app.function(image=gpu_image, gpu=GPU, cpu=16, memory=196608, timeout=1800, volumes={MOUNT: volume},
               single_use_containers=True, max_containers=10, region=COLD_START_REGION)
 def cold_start_sample(request: dict, image: bytes, gpus: int = 1, trace: bool = False) -> dict:
-    """One fresh container: `request` up to its first DiT step, then stop."""
+    """One fresh container: `request` up to its first DiT step, then stop. A container whose driver has
+    no JIT cache archive yet saves one after the clock has stopped (the Volume is writable for that)."""
     import sys
     import threading
     if ROOT not in sys.path:
@@ -449,8 +475,9 @@ def cold_start_sample(request: dict, image: bytes, gpus: int = 1, trace: bool = 
     work = Path(tempfile.mkdtemp(prefix='wan21-cold-start-'))
     (work / 'image.png').write_bytes(image)
     traces = work / 'trace' if trace else None
-    service = native_service(str(work / 'owner'), measure.environment(work / 'first-dit', traces), plans=backend_plans(),
-                             gpus=gpus).start()
+    jit = restore_jit_cache()
+    service = native_service(str(work / 'owner'), {**jit['environment'], **measure.environment(work / 'first-dit', traces)},
+                             plans=backend_plans(), gpus=gpus).start()
     spec = {**request, 'image': str(work / 'image.png'), 'out': str(work / 'out.mp4')}
     errors = []
 
@@ -461,4 +488,10 @@ def cold_start_sample(request: dict, image: bytes, gpus: int = 1, trace: bool = 
             errors.append(repr(error))
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    return measure.sample(STARTED_NS, measure.wait(work / 'first-dit', thread.is_alive), ''.join(errors), traces)
+    from core_infra.runtime import jit_cache
+    stamp = measure.wait(work / 'first-dit', thread.is_alive)
+    report = jit_cache.report(jit)
+    if stamp and jit_cache.save(jit, first_only=True):  # after the clock: kernels compiled up to the first DiT step
+        volume.commit()
+        report['saved'] = jit['sha256']
+    return measure.sample(STARTED_NS, stamp, ''.join(errors), traces, jit=report)
