@@ -8,6 +8,9 @@ container is stopped before denoising. Python's `time.monotonic_ns` reads the sa
 With a `trace` directory, the native processes also write their startup spans there
 (`NATIVE_STARTUP_TRACE_LEVEL=io`, on the same clock), and `sample` returns them with the container's
 start and first-DiT timestamps; `collect(..., save=DIR)` writes them under DIR, one folder a sample.
+With `jit`, a sample also carries its driver JIT cache report (`jit_cache.report`, with 'saved' when
+the sample recorded its driver's first archive), and the report says how many containers restored
+their host's archive and how many saved one.
 """
 import gzip
 import json
@@ -47,8 +50,10 @@ def wait(marker, alive, limit=1200.0):
     return None
 
 
-def sample(started_ns, stamp, error='', trace=None):
+def sample(started_ns, stamp, error='', trace=None, jit=None):
     result = {'seconds': (stamp - started_ns) / 1e9 if stamp else None, 'error': '' if stamp else error[-2000:]}
+    if jit is not None:
+        result['jit_cache'] = jit
     if trace is not None:
         result['trace'] = {'started_ns': started_ns, 'first_dit_ns': stamp,
                            'files': {p.name: gzip.compress(p.read_bytes()) for p in sorted(Path(trace).glob('*.jsonl'))}}
@@ -88,11 +93,22 @@ def write_trace(directory, result):
 
 
 def report(samples):
-    """One line: P50/P90 (linear interpolation), range and failures of `samples`."""
+    """P50/P90 (linear interpolation), range and failures of `samples`; then, if the samples carry
+    driver JIT cache reports, how many containers restored their host's archive."""
     seconds = [s['seconds'] for s in samples if isinstance(s, dict) and s.get('seconds') is not None]
     failed = len(samples) - len(seconds)
     if not seconds:
-        return f'cold start  no sample reached the first DiT step ({failed} failed)'
-    return (f'cold start  P50 {statistics.median(seconds):.1f} s, P90 {quantile(seconds, 0.9):.1f} s, '
-            f'min {min(seconds):.1f} s, max {max(seconds):.1f} s ({len(seconds)} containers'
-            + (f', {failed} failed)' if failed else ')'))
+        line = f'cold start  no sample reached the first DiT step ({failed} failed)'
+    else:
+        line = (f'cold start  P50 {statistics.median(seconds):.1f} s, P90 {quantile(seconds, 0.9):.1f} s, '
+                f'min {min(seconds):.1f} s, max {max(seconds):.1f} s ({len(seconds)} containers'
+                + (f', {failed} failed)' if failed else ')'))
+    caches = [s['jit_cache'] for s in samples if isinstance(s, dict) and s.get('jit_cache')]
+    if caches:
+        restored = sum(cache['state'] == 'restored' for cache in caches)
+        others = sorted({f"{cache['state']} on {cache.get('key')}" for cache in caches if cache['state'] != 'restored'})
+        saved = sum('saved' in cache for cache in caches)
+        line += (f'\nJIT cache   restored in {restored} of {len(caches)} containers'
+                 + (f" (others: {', '.join(others)})" if others else '')
+                 + (f'; {saved} saved what their driver compiled, for later containers' if saved else ''))
+    return line

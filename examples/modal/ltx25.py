@@ -13,7 +13,9 @@ Modal Volume, copies their tensors into 64 MiB files (a storage layout of the sa
 reads several times faster from a Volume) and, once per geometry (--width, --height, --frames,
 --fps) and branch, traces the pinned PyTorch reference on one B200 to export a native profile.
 Later runs go straight to native inference: the `ltx25` executable alone, without Python or
-PyTorch. Prompt, seed and image change per request.
+PyTorch. Prompt, seed and image change per request. A run on a host whose driver has no recorded
+CUDA JIT cache on the Volume yet also saves the kernels the driver compiled, so that later
+containers on that driver skip compiling them (core_infra/runtime/jit_cache.py).
 
     modal run examples/modal/ltx25.py --cold-start 30
 
@@ -74,6 +76,7 @@ if not MOUNT.startswith("/") or MOUNT == "/" or ".." in Path(MOUNT).parts:
 WEIGHTS_DIR = f"{MOUNT}/weights/{MODEL_REVISION}"
 DECLARATION = f"{WEIGHTS_DIR}/native-checkpoint.declaration.json"
 LAYOUT = f"{WEIGHTS_DIR}/layout-64m"  # the same tensors in 64 MiB files; declaration in layout.json
+JIT_CACHE = f"{MOUNT}/cuda-jit-cache"  # the driver's compiled kernels, one archive per driver and GPU
 SOURCE_IDENTITY = "/opt/ltx-ref.identity.json"
 SITE = "/usr/local/lib/python3.12/site-packages"
 CUDA, SDK = f"{SITE}/nvidia/cu13", "/opt/sdk"
@@ -300,6 +303,15 @@ def save_plans(recorded, profile_dir):
     (target / "manifest.json").write_text(json.dumps({"files": files}, indent=1))
 
 
+def restore_jit_cache():
+    """This host's recorded CUDA JIT cache, unpacked before `ltx25` starts; its 'environment' points
+    the driver at it (core_infra/runtime/jit_cache.py)."""
+    import sys
+    sys.path.insert(0, "/opt/native-video-inference")
+    from core_infra.runtime import jit_cache
+    return jit_cache.restore(JIT_CACHE)
+
+
 def native_environment(plans, gpus=1):
     """`ltx25 infer`'s environment on `gpus` GPUs. The model admits the published checkpoint; its
     readers take the same tensors from the layout, with O_DIRECT reads (a Volume serves buffered reads
@@ -343,13 +355,16 @@ def infer(profile: str, request: dict | None, image: bytes | None, run: str, gpu
     config["weights"] = WEIGHTS_DIR  # weights always come from this volume
     (output / "profile.json").write_text(json.dumps(config, indent=1))
     plans, recorded = backend_plans(Path(profile).parent)
-    environment = native_environment(plans, gpus)
+    jit = restore_jit_cache()
+    environment = {**native_environment(plans, gpus), **jit["environment"]}
     started = time.monotonic()
     # Progress goes to stderr (container logs); the final JSON report goes to stdout.
     result = subprocess.run(["ltx25", "infer", str(output / "profile.json"), str(output / "request.json"),
                              str(output)], env=environment, stdout=subprocess.PIPE, text=True)
     if recorded and not result.returncode:
         save_plans(recorded, Path(profile).parent)
+    from core_infra.runtime import jit_cache
+    saved = not result.returncode and jit_cache.save(jit)  # kernels the driver compiled that the archive lacks
     volume.commit()
     if result.returncode:
         raise RuntimeError(f"native inference failed with exit code {result.returncode}")
@@ -359,7 +374,8 @@ def infer(profile: str, request: dict | None, image: bytes | None, run: str, gpu
                "cold_start": (marker["monotonic_ns"] - entered) / 1e9 if marker else None,
                "mp4": report["decoded"].get("mp4"), "latents": report["outputs"],
                "world_size": report["parallel"]["world_size"],
-               "sampling_steps_per_stage": report["sampling_steps_per_stage"]}
+               "sampling_steps_per_stage": report["sampling_steps_per_stage"],
+               "jit_cache": {**jit_cache.report(jit), **({"saved": jit["sha256"]} if saved else {})}}
     manifests = {key: json.loads((Path(config[key]) / "manifest.json").read_text())
                  for key in ("gold", "audio", "video")}
     captured = manifests["gold"]["identity"]["request"]
@@ -428,6 +444,8 @@ def main(prompt: str = "", image: str = "", seed: int = 42, width: int = 1472, h
     if matches:
         print("PyTorch     " + ("byte-identical" if all(matches.values()) else f"DIFFERS: {matches}"))
     print(f"outputs     Volume {VOLUME_NAME} at {summary['output']}")
+    jit = summary["jit_cache"]
+    print(f"JIT cache   {jit['state']} for {jit['key']}" + (", saved what the driver compiled" if "saved" in jit else ""))
 
 
 def profile_name(image, width, height, frames, fps):
@@ -441,10 +459,12 @@ def on_gpus(function, gpus, **options):
     return function.with_options(**options) if options else function
 
 
-@app.function(image=native, gpu=GPU, cpu=16, memory=196608, timeout=1800, volumes={MOUNT: volume.read_only()},
+@app.function(image=native, gpu=GPU, cpu=16, memory=196608, timeout=1800, volumes={MOUNT: volume},
               single_use_containers=True, max_containers=10, region=COLD_START_REGION)
 def cold_start_sample(profile: str, gpus: int = 1, trace: bool = False) -> dict:
-    """One fresh container: the profile's own request up to its first DiT step, then stop."""
+    """One fresh container: the profile's own request up to its first DiT step, then stop. A container
+    whose driver has no JIT cache archive yet saves one after the clock has stopped (the Volume is
+    writable for that)."""
     import subprocess
     import sys
     import tempfile
@@ -464,10 +484,17 @@ def cold_start_sample(profile: str, gpus: int = 1, trace: bool = False) -> dict:
     if recorded:
         raise RuntimeError("this profile has no recorded plans; run `modal run examples/modal/ltx25.py` first")
     traces = work / "trace" if trace else None
-    environment = {**native_environment(plans, gpus), **measure.environment(work / "first-dit", traces)}
+    jit = restore_jit_cache()
+    environment = {**native_environment(plans, gpus), **jit["environment"],
+                   **measure.environment(work / "first-dit", traces)}
     with open(work / "stderr", "w") as stderr:
         process = subprocess.Popen(["ltx25", "infer", str(work / "profile.json"), str(work / "request.json"),
                                     str(work / "output")], env=environment, stdout=subprocess.DEVNULL, stderr=stderr)
         stamp = measure.wait(work / "first-dit", lambda: process.poll() is None)
         process.kill()
-    return measure.sample(STARTED_NS[0], stamp, (work / "stderr").read_text(), traces)
+    from core_infra.runtime import jit_cache
+    report = jit_cache.report(jit)
+    if stamp and jit_cache.save(jit, first_only=True):  # after the clock: kernels compiled up to the first DiT step
+        volume.commit()
+        report["saved"] = jit["sha256"]
+    return measure.sample(STARTED_NS[0], stamp, (work / "stderr").read_text(), traces, jit=report)

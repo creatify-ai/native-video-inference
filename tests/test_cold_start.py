@@ -31,6 +31,18 @@ def test_samples_and_report():
     assert 'no sample' in cold_start.report([{'seconds': None}])
 
 
+def test_report_counts_containers_that_restored_their_jit_cache():
+    restored = {'state': 'restored', 'key': '620.70.10-nvidia-b200'}
+    assert cold_start.sample(1_000_000_000, 8_500_000_000, jit=restored)['jit_cache'] == restored
+    samples = [{'seconds': 7.0, 'jit_cache': restored}, {'seconds': 8.0, 'jit_cache': restored},
+               {'seconds': 15.0, 'jit_cache': {'state': 'missing', 'key': '620.70.06-nvidia-b200'}}]
+    assert cold_start.report(samples).splitlines()[1] == (
+        'JIT cache   restored in 2 of 3 containers (others: missing on 620.70.06-nvidia-b200)')
+    samples[2]['jit_cache']['saved'] = 'f' * 64
+    assert cold_start.report(samples).splitlines()[1].endswith(
+        '(others: missing on 620.70.06-nvidia-b200); 1 saved what their driver compiled, for later containers')
+
+
 def test_collect_maps_one_call_per_container_and_keeps_failures(capsys):
     class Function:
         def map(self, *columns, return_exceptions, order_outputs):

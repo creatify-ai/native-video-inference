@@ -32,7 +32,9 @@ completed components are kept. The new packages are then read through once.
 
 Later runs go straight to one B200. Outputs go to <volume>/outputs/<run-id>/output/, including
 the raw dit/final_video.raw, dit/final_audio.raw, video_decode/frames.raw and audio.raw, with
-their SHA-256 in report.json. The MP4 is downloaded to --out.
+their SHA-256 in report.json. The MP4 is downloaded to --out. A run on a host whose driver has no
+recorded CUDA JIT cache on the Volume yet also saves the kernels the driver compiled, so that later
+containers on that driver skip compiling them (core_infra/runtime/jit_cache.py).
 
     modal run examples/modal/h3.py --cold-start 30
 
@@ -102,6 +104,7 @@ settings = {'H3_VOLUME': VOLUME_NAME, 'H3_MOUNT': MOUNT, 'H3_APP_NAME': APP_NAME
 secrets = [modal.Secret.from_name(HF_SECRET)] if HF_SECRET else []
 repository = Path(__file__).resolve().parents[2] if modal.is_local() else None
 CHECKPOINT = f'{MOUNT}/hf/{REVISION}'
+JIT_CACHE = f'{MOUNT}/cuda-jit-cache'  # the driver's compiled kernels, one archive per driver and GPU
 
 
 def prepared(workflow):
@@ -305,11 +308,22 @@ def with_inputs(request, inputs, directory):
     return request
 
 
+def restore_jit_cache():
+    """This host's recorded CUDA JIT cache, unpacked into a local directory and set for the native
+    processes this container starts (core_infra/runtime/jit_cache.py)."""
+    from core_infra.runtime import jit_cache
+    state = jit_cache.restore(JIT_CACHE)
+    os.environ.update(state['environment'])
+    return state
+
+
 @app.function(image=image, gpu=GPU, cpu=16, memory=196608, timeout=2 * 3600, volumes={MOUNT: volume})
 def infer(config: str, request: dict, inputs: dict, run_id: str) -> dict:
     """Run one request; `inputs` maps a request field to (file name, bytes) from the caller."""
+    from core_infra.runtime import jit_cache
     from models.minimax_h3_official.native_pipeline import MiniMaxH3Pipeline
     entered = STARTED_NS.pop() if STARTED_NS else time.monotonic_ns()
+    jit = restore_jit_cache()
     marker = Path('/tmp/h3-first-dit')  # the DiT process appends (pid, CLOCK_MONOTONIC ns) at its first operation
     marker.unlink(missing_ok=True)
     os.environ.update(NATIVE_FIRST_DIT_TRACE='1', NATIVE_FIRST_DIT_NOTIFY_FILE=str(marker))
@@ -318,12 +332,14 @@ def infer(config: str, request: dict, inputs: dict, run_id: str) -> dict:
     request = with_inputs(request, inputs, run / 'inputs')
     try:
         report = MiniMaxH3Pipeline.from_prepared(config).run(request, run / 'output')
+        saved = jit_cache.save(jit)  # kernels the driver compiled that the archive lacks
     finally:
         volume.commit()
     video = run / 'output/output.mp4'
     stamp = marker.read_bytes()[8:16] if marker.exists() else b''
     return {'report': report, 'output': str(run / 'output'), 'mp4': video.read_bytes() if video.exists() else None,
-            'cold_start': (int.from_bytes(stamp, 'little') - entered) / 1e9 if stamp else None}
+            'cold_start': (int.from_bytes(stamp, 'little') - entered) / 1e9 if stamp else None,
+            'jit_cache': {**jit_cache.report(jit), **({'saved': jit['sha256']} if saved else {})}}
 
 
 @app.local_entrypoint()
@@ -372,6 +388,8 @@ def main(prompt: str = PROMPT, workflow: str = 'fl2va', first_frame: str = '', l
         target.write_bytes(result['mp4'])
         print(f"video       {target} ({width}x{height}, {report['num_frames']} frames)")
     print(f"outputs     Volume {VOLUME_NAME} at {result['output']}")
+    jit = result['jit_cache']
+    print(f"JIT cache   {jit['state']} for {jit['key']}" + (', saved what the driver compiled' if 'saved' in jit else ''))
 
 
 def request_spec(prompt, workflow, first_frame, last_frame, reference, reference_descriptor, width, height, frames,
@@ -395,14 +413,17 @@ def request_spec(prompt, workflow, first_frame, last_frame, reference, reference
     return request, inputs
 
 
-@app.function(image=image, gpu=GPU, cpu=16, memory=196608, timeout=1800, volumes={MOUNT: volume.read_only()},
+@app.function(image=image, gpu=GPU, cpu=16, memory=196608, timeout=1800, volumes={MOUNT: volume},
               single_use_containers=True, max_containers=10, region=COLD_START_REGION)
 def cold_start_sample(config: str, request: dict, inputs: dict, trace: bool = False) -> dict:
-    """One fresh container: one request up to its first DiT step, then stop."""
+    """One fresh container: one request up to its first DiT step, then stop. A container whose driver
+    has no JIT cache archive yet saves one after the clock has stopped (the Volume is writable for that)."""
     import tempfile
     import threading
     from core_infra.runtime import cold_start as measure
+    from core_infra.runtime import jit_cache
     from models.minimax_h3_official.native_pipeline import MiniMaxH3Pipeline
+    jit = restore_jit_cache()
     work = Path(tempfile.mkdtemp(prefix='h3-cold-start-'))
     traces = work / 'trace' if trace else None
     os.environ.update(measure.environment(work / 'first-dit', traces))
@@ -418,4 +439,9 @@ def cold_start_sample(config: str, request: dict, inputs: dict, trace: bool = Fa
             errors.append(repr(error))
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    return measure.sample(STARTED_NS[0], measure.wait(work / 'first-dit', thread.is_alive), ''.join(errors), traces)
+    stamp = measure.wait(work / 'first-dit', thread.is_alive)
+    report = jit_cache.report(jit)
+    if stamp and jit_cache.save(jit, first_only=True):  # after the clock: kernels compiled up to the first DiT step
+        volume.commit()
+        report['saved'] = jit['sha256']
+    return measure.sample(STARTED_NS[0], stamp, ''.join(errors), traces, jit=report)

@@ -88,6 +88,22 @@ runs them sequence parallel, each GPU taking half of the video tokens (a warm re
 stages take 1.5–1.6 s instead of 1.8–2.0 s). In each case the container reads about as much as one GPU
 does.
 
+### Driver JIT cache
+
+The table above predates Modal's December 2026 B200 drivers, 620.70.06 and 620.70.10. With the same
+image, every fresh process on these drivers compiles about 200 MB of cuBLAS and cuDNN kernels again,
+including ones the libraries ship as B200 machine code. On 2026-12-11, every example's cold-start
+P50 on `main` was 16 to 27 s (one round of 30 for each row of the table, ten at a time).
+
+The examples now keep the driver's JIT cache on their Volume, one archive per driver and GPU model
+(`core_infra/runtime/jit_cache.py`). Each container unpacks its host's archive (0.3 to 2.3 s) before
+any model process starts. A host whose driver has no archive yet compiles as before, and an ordinary
+run or a `--cold-start` container on it saves one for the containers after it. In the same round,
+run against `main` at the same time, the archive cut the P50 by 5.7 to 15.1 s for H3 and LTX. Two
+later rounds of 30 for each row gave P50s of 8.6 to 26.8 s, with the fastest containers at 5.2 to
+8.6 s. The spread between rounds comes from weight reads, not the driver (Wan's startup traces), so
+these rounds are not yet back to the table above.
+
 ### Warm Volumes
 
 Modal caches Volume data on the hosts that have read it. A new Volume, or newly written files, start
